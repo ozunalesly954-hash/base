@@ -15,7 +15,7 @@ use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
 use base_builder_core::{
-    BasePayloadBuilderCtx, BestFlashblocksTxs, BlockDeferrals, ExecutionInfo,
+    BasePayloadBuilderCtx, BestFlashblocksTxs, BlockDeferrals, ExecutionInfo, FlashblocksBlock,
     ParkableBestPayloadTransactions, ParkablePayloadTransactions, ParkedPredicateIndex,
     RejectionCache, ResourceLimits, RestingPredicateMode, ValidityPredicateKey,
 };
@@ -32,17 +32,13 @@ use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use evm2::evm::{AccountChanges, AccountInfo, InMemoryDB, StorageOverlay};
 use reth_chainspec::ChainSpec;
 use reth_payload_util::PayloadTransactions;
 use reth_primitives_traits::{Recovered, SealedHeader};
-use reth_revm::State;
 use reth_transaction_pool::{
     BestTransactions, TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
     pool::PendingPool,
-};
-use revm::{
-    database::{InMemoryDB, TransitionState},
-    state::{Account, AccountInfo, EvmState},
 };
 
 type Ordering = BaseOrdering<BasePooledTransaction>;
@@ -53,6 +49,39 @@ const PREDICATE_TRANSACTION_COUNT: usize = 10_000;
 
 fn address(index: usize) -> Address {
     Address::from_word(U256::from(index + 1).into())
+}
+
+/// One account's balance change from zero, owned so benchmarks can lend it as
+/// [`AccountChanges`].
+struct BalanceChange {
+    address: Address,
+    original: AccountInfo,
+    current: AccountInfo,
+    storage: StorageOverlay,
+}
+
+impl BalanceChange {
+    fn new(address: Address, balance: U256) -> Self {
+        Self {
+            address,
+            original: AccountInfo::default(),
+            current: AccountInfo::default().with_balance(balance),
+            storage: StorageOverlay::default(),
+        }
+    }
+
+    fn changes(&self) -> [AccountChanges<'_>; 1] {
+        [AccountChanges {
+            address: self.address,
+            original: Some(&self.original),
+            current: Some(&self.current),
+            created: false,
+            selfdestructed: false,
+            touched: false,
+            code: None,
+            storage: &self.storage,
+        }]
+    }
 }
 
 fn predicates(
@@ -269,12 +298,7 @@ fn run_predicate_selection(pool: &Pool, db: &mut InMemoryDB) -> usize {
         black_box(&transaction);
         best.mark_current_committed();
         selected += 1;
-        assert!(
-            predicate_index
-                .affected_by_state(&EvmState::default())
-                .affected_transactions
-                .is_empty()
-        );
+        assert!(predicate_index.affected_by_state([]).affected_transactions.is_empty());
     }
 
     selected
@@ -343,17 +367,14 @@ fn predicate_index_benches(c: &mut Criterion) {
             }
 
             let changed_address = if shared_state { shared_address } else { address(0) };
-            let mut changed_state = EvmState::default();
-            let mut changed_account = Account::default();
-            changed_account.info.balance = U256::ONE;
-            changed_state.insert(changed_address, changed_account);
+            let changed_state = BalanceChange::new(changed_address, U256::ONE);
 
             group.bench_function(
                 format!(
                     "parked={parked_transactions}/state={}",
                     if shared_state { "shared" } else { "unique" }
                 ),
-                |b| b.iter(|| black_box(index.affected_by_state(&changed_state))),
+                |b| b.iter(|| black_box(index.affected_by_state(changed_state.changes()))),
             );
         }
     }
@@ -428,8 +449,8 @@ fn resting_block(resting: usize) -> (Pool, InMemoryDB) {
         let priority_fee = if sender_index < resting { 10 } else { 1 };
         pool.add_transaction(executable_transaction(sender_index, priority_fee, predicates), 0);
         db.insert_account_info(
-            address(RESTING_SENDER_OFFSET + sender_index),
-            AccountInfo { balance: U256::from(u128::MAX), ..Default::default() },
+            &address(RESTING_SENDER_OFFSET + sender_index),
+            AccountInfo::default().with_balance(U256::from(u128::MAX)),
         );
     }
     (pool, db)
@@ -469,7 +490,7 @@ fn resting_best_txs(pool: &Pool, mode: RestingPredicateMode) -> BenchBestTxs {
 fn run_resting_block(
     ctx: &BasePayloadBuilderCtx,
     pool: &Pool,
-    state: &mut State<InMemoryDB>,
+    state: &mut FlashblocksBlock<InMemoryDB>,
     best: &mut BenchBestTxs,
 ) -> usize {
     let mut info = ExecutionInfo::default();
@@ -486,7 +507,10 @@ fn run_resting_block(
             ..Default::default()
         };
         black_box(
-            ctx.execute_best_transactions(&mut info, &mut deferrals, state, best, &limits)
+            state
+                .execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                    ctx.execute_best_transactions(&mut info, &mut deferrals, state, best, &limits)
+                })
                 .expect("in-memory execution cannot fail"),
         );
         let committed = info.executed_transactions[committed_until..]
@@ -533,7 +557,7 @@ fn resting_predicate_benches(c: &mut Criterion) {
                 format!("resting={resting}/flashblocks={RESTING_FLASHBLOCKS}/mode={mode:?}"),
                 |b| {
                     b.iter_batched(
-                        || State::builder().with_database(db.clone()).with_bundle_update().build(),
+                        || FlashblocksBlock::new(db.clone()),
                         |mut state| {
                             let mut best = resting_best_txs(&pool, mode);
                             let executed = run_resting_block(&ctx, &pool, &mut state, &mut best);
@@ -569,9 +593,9 @@ fn run_resting_blocks(
     let mut resting = RestingPredicates::new(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD);
     let mut parent = B256::ZERO;
     for block in 1..=RESTING_BLOCKS {
-        resting.begin_block(parent, block, Some(&TransitionState::default()));
+        resting.begin_block(parent, block, Some(&[]));
         let mut best = resting_best_txs(pool, mode).with_resting_predicates(resting);
-        let mut state = State::builder().with_database(db.clone()).with_bundle_update().build();
+        let mut state = FlashblocksBlock::new(db.clone());
         let executed = run_resting_block(ctx, pool, &mut state, &mut best);
         assert_eq!(executed, RESTING_FLASHBLOCKS * RESTING_FILLER_PER_FLASHBLOCK);
         resting = best.take_resting_predicates();
@@ -645,12 +669,10 @@ fn predicate_index_threshold_benches(c: &mut Criterion) {
                 },
             );
         }
-        let mut changed_account = Account::default();
-        changed_account.info.balance = U256::ONE;
-        let changed_state = EvmState::from_iter([(watched_address, changed_account)]);
+        let changed_state = BalanceChange::new(watched_address, U256::ONE);
         group.bench_function(name, |b| {
             b.iter(|| {
-                let effects = index.affected_by_state(&changed_state);
+                let effects = index.affected_by_state(changed_state.changes());
                 let expected = usize::from(parked_transactions < threshold) * parked_transactions;
                 assert_eq!(effects.affected_transactions.len(), expected);
                 black_box(effects);
@@ -698,9 +720,7 @@ fn predicate_index_crossing_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("tx_selection/predicate_index_crossing");
     group.sample_size(10);
     let watched_address = address(777_777);
-    let mut changed_account = Account::default();
-    changed_account.info.balance = U256::from(PARKED_TRANSACTIONS);
-    let changed_state = EvmState::from_iter([(watched_address, changed_account)]);
+    let changed_state = BalanceChange::new(watched_address, U256::from(PARKED_TRANSACTIONS));
 
     for (name, threshold) in [
         ("flat/all_thresholds", usize::MAX),
@@ -722,7 +742,7 @@ fn predicate_index_crossing_benches(c: &mut Criterion) {
         }
         group.bench_function(name, |b| {
             b.iter(|| {
-                let effects = index.affected_by_state(&changed_state);
+                let effects = index.affected_by_state(changed_state.changes());
                 assert_eq!(effects.affected_transactions.len(), PARKED_TRANSACTIONS);
                 black_box(effects);
             });
@@ -771,9 +791,7 @@ fn predicate_index_lifecycle_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("tx_selection/predicate_index_lifecycle");
     group.sample_size(10);
     let watched_address = address(888_888);
-    let mut changed_account = Account::default();
-    changed_account.info.balance = U256::ONE;
-    let changed_state = EvmState::from_iter([(watched_address, changed_account)]);
+    let changed_state = BalanceChange::new(watched_address, U256::ONE);
 
     for (name, threshold, parked_transactions) in [
         ("flat/one", usize::MAX, 1),
@@ -796,7 +814,7 @@ fn predicate_index_lifecycle_benches(c: &mut Criterion) {
                         },
                     );
                 }
-                let effects = index.affected_by_state(&changed_state);
+                let effects = index.affected_by_state(changed_state.changes());
                 let expected = usize::from(parked_transactions < threshold) * parked_transactions;
                 assert_eq!(effects.affected_transactions.len(), expected);
                 black_box(effects);

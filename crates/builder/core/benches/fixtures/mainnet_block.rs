@@ -13,8 +13,8 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, keccak256};
 use base_builder_core::{
     BasePayloadBuilderCtx, BestFlashblocksTxs, BlockDeferrals, ExecutionInfo,
-    FlashblockDiagnostics, ParkableBestPayloadTransactions, RejectionCache, ResourceLimits,
-    RestingPredicateMode,
+    FlashblockDiagnostics, FlashblocksBlock, ParkableBestPayloadTransactions, RejectionCache,
+    ResourceLimits, RestingPredicateMode,
 };
 use base_common_consensus::{BaseTransactionSigned, BaseTxEnvelope};
 use base_execution_chainspec::BaseChainSpec;
@@ -22,14 +22,13 @@ use base_execution_txpool::{
     BaseOrdering, BasePooledTransaction, ParkedBestTransactions, ValidityOperator,
     ValidityPredicate,
 };
+use evm2::evm::{AccountInfo, InMemoryDB};
 use reth_chainspec::ChainSpec;
 use reth_primitives_traits::{Recovered, SealedHeader};
-use reth_revm::State;
 use reth_transaction_pool::{
     BestTransactions, TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
     pool::PendingPool,
 };
-use revm::{database::InMemoryDB, state::AccountInfo};
 
 pub(crate) type Ordering = BaseOrdering<BasePooledTransaction>;
 pub(crate) type Pool = PendingPool<Ordering>;
@@ -270,8 +269,8 @@ impl MainnetBlock {
         let mut pre_state = InMemoryDB::default();
         for sender_id in 0..Self::SENDER_COUNT {
             pre_state.insert_account_info(
-                Self::sender(sender_id),
-                AccountInfo::from_balance(U256::from(SENDER_BALANCE)),
+                &Self::sender(sender_id),
+                AccountInfo::default().with_balance(U256::from(SENDER_BALANCE)),
             );
         }
 
@@ -356,8 +355,8 @@ impl MainnetBlock {
         }
     }
 
-    pub(crate) fn fresh_state(&self) -> State<InMemoryDB> {
-        State::builder().with_database(self.pre_state.clone()).with_bundle_update().build()
+    pub(crate) fn fresh_state(&self) -> FlashblocksBlock<InMemoryDB> {
+        FlashblocksBlock::new(self.pre_state.clone())
     }
 
     /// An empty rejection cache. Created outside the timed region, as the builder's cache
@@ -373,7 +372,7 @@ impl MainnetBlock {
     /// clones.
     pub(crate) fn build(
         &self,
-        state: &mut State<InMemoryDB>,
+        state: &mut FlashblocksBlock<InMemoryDB>,
         rejection_cache: &RejectionCache,
         mode: RestingPredicateMode,
     ) -> BlockTotals {
@@ -388,15 +387,16 @@ impl MainnetBlock {
                 best.refresh_iterator(parkable(pool));
             }
             let committed_until = info.executed_transactions.len();
-            let diag = self
-                .ctx
-                .execute_best_transactions(
-                    &mut info,
-                    &mut deferrals,
-                    state,
-                    &mut best,
-                    &Self::limits(flashblock),
-                )
+            let diag = state
+                .execute(&self.ctx.evm_config, self.ctx.evm_env.clone(), |state| {
+                    self.ctx.execute_best_transactions(
+                        &mut info,
+                        &mut deferrals,
+                        state,
+                        &mut best,
+                        &Self::limits(flashblock),
+                    )
+                })
                 .expect("build loop succeeds");
             let committed: Vec<_> = info.executed_transactions[committed_until..]
                 .iter()

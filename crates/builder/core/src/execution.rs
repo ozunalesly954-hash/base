@@ -7,7 +7,7 @@ use core::fmt::Debug;
 use ExecutionMeteringLimitExceeded::TransactionExecutionTime;
 use alloy_primitives::{Address, U256};
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned};
-use base_common_evm::BaseTransactionError;
+use base_execution_evm::BaseInvalidTxError;
 use derive_more::Display;
 use thiserror::Error;
 
@@ -143,7 +143,7 @@ pub enum TxnExecutionError {
 
     /// Internal EVM error during transaction execution.
     #[error("internal error: {0}")]
-    InternalError(BaseTransactionError),
+    InternalError(BaseInvalidTxError),
 
     /// EVM execution error.
     #[error("EVM error")]

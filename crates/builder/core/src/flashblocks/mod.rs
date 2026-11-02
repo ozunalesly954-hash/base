@@ -33,3 +33,6 @@ pub use resting::{RestingPayloadTransactions, RestingStats};
 
 mod service;
 pub use service::FlashblocksServiceBuilder;
+
+mod state;
+pub use state::{CommittedChanges, FlashblockState, FlashblocksBlock};

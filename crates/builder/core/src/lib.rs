@@ -37,13 +37,13 @@ mod transaction_events;
 mod flashblocks;
 pub use flashblocks::{
     BasePayloadBuilderCtx, BestFlashblocksTxs, BlockDeferrals, BlockPayloadJob,
-    BlockPayloadJobGenerator, BuildArguments, FLOW_STANDARD, FLOW_VALIDITY, FlashblockDiagnostics,
-    FlashblockSelectionOutcome, FlashblocksExtraCtx, FlashblocksServiceBuilder, InclusionFlow,
-    InclusionTracker, ParkableBestPayloadTransactions, ParkablePayloadTransactions,
-    ParkedPredicateIndex, PayloadBuilder, PayloadHandler, PayloadJobDeadline,
-    PayloadTransactionInvalidated, PredicateLoadTracker, PredicateReadRecorder, ResolvePayload,
-    RestingPayloadTransactions, RestingStats, StateChangeEffects, ValidityPredicateEvaluation,
-    ValidityPredicateKey,
+    BlockPayloadJobGenerator, BuildArguments, CommittedChanges, FLOW_STANDARD, FLOW_VALIDITY,
+    FlashblockDiagnostics, FlashblockSelectionOutcome, FlashblockState, FlashblocksBlock,
+    FlashblocksExtraCtx, FlashblocksServiceBuilder, InclusionFlow, InclusionTracker,
+    ParkableBestPayloadTransactions, ParkablePayloadTransactions, ParkedPredicateIndex,
+    PayloadBuilder, PayloadHandler, PayloadJobDeadline, PayloadTransactionInvalidated,
+    PredicateLoadTracker, PredicateReadRecorder, ResolvePayload, RestingPayloadTransactions,
+    RestingStats, StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
 };
 
 mod extension;

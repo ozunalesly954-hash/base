@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use alloy_primitives::TxHash;
 use base_execution_txpool::{ValidityConditions, ValidityPredicate};
-use revm::state::EvmState;
+use evm2::evm::AccountChanges;
 
 /// Work an iterator spent holding back resting transactions since it was last asked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,7 +35,11 @@ pub trait RestingPayloadTransactions {
     fn release(&mut self, _transaction_hash: TxHash) {}
 
     /// Wakes transactions resting on state changed by one committed transaction.
-    fn record_committed_state(&mut self, _state: &EvmState) {}
+    fn record_committed_state<'a>(
+        &mut self,
+        _changes: impl IntoIterator<Item = AccountChanges<'a>>,
+    ) {
+    }
 
     /// Returns whether a transaction with `predicates` rests under an unchanged predicate.
     fn is_resting(&self, _transaction_hash: TxHash, _predicates: &ValidityConditions) -> bool {

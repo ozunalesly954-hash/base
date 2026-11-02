@@ -39,8 +39,8 @@ use std::{env, hint::black_box, io, path::PathBuf, sync::Arc, thread, time::Dura
 use alloy_primitives::{Address, Bytes, U256};
 use base_builder_core::{
     BasePayloadBuilderCtx, BestFlashblocksTxs, BlockDeferrals, ExecutionInfo,
-    FlashblockDiagnostics, ParkableBestPayloadTransactions, RejectionCache, ResourceLimits,
-    RestingPredicateMode,
+    FlashblockDiagnostics, FlashblocksBlock, ParkableBestPayloadTransactions, RejectionCache,
+    ResourceLimits, RestingPredicateMode,
 };
 use base_execution_txpool::{BasePooledTransaction, ValidityOperator, ValidityPredicate};
 use base_observability_events::{
@@ -49,15 +49,17 @@ use base_observability_events::{
     TransactionEventWriterConfig,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
+use evm2::{
+    bytecode::Bytecode,
+    evm::{AccountInfo, InMemoryDB},
+};
 use fixture::{
     MainnetBlock, OVERSIZED_CALLDATA_BYTES, Ordering, Pool, PoolTx, REJECTION_CACHE_TTL,
     SENDER_BALANCE, TX_DATA_LIMIT, address, builder_context, incompressible_calldata, parkable,
     spread_priority_fee,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use reth_revm::State;
 use reth_transaction_pool::{ValidPoolTransaction, pool::PendingPool};
-use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
 use tracing_subscriber::{EnvFilter, fmt};
 
 type Candidates = BestFlashblocksTxs<
@@ -298,13 +300,14 @@ impl Fixture {
         let mut pre_state = InMemoryDB::default();
         let balance = U256::from(SENDER_BALANCE);
         for index in 0..CANDIDATE_COUNT {
-            pre_state.insert_account_info(sender(index), AccountInfo::from_balance(balance));
+            pre_state
+                .insert_account_info(&sender(index), AccountInfo::default().with_balance(balance));
         }
         for (contract, code) in
             [(counter_contract(), &COUNTER_CODE[..]), (revert_contract(), &REVERT_CODE[..])]
         {
             pre_state.insert_account_info(
-                contract,
+                &contract,
                 AccountInfo::default().with_code(Bytecode::new_raw(Bytes::copy_from_slice(code))),
             );
         }
@@ -332,15 +335,27 @@ impl Fixture {
         )
     }
 
-    fn fresh_state(&self) -> State<InMemoryDB> {
-        State::builder().with_database(self.pre_state.clone()).with_bundle_update().build()
+    fn fresh_state(&self) -> FlashblocksBlock<InMemoryDB> {
+        FlashblocksBlock::new(self.pre_state.clone())
     }
 
-    fn build(&self, state: &mut State<InMemoryDB>, best: &mut Candidates) -> FlashblockDiagnostics {
+    fn build(
+        &self,
+        state: &mut FlashblocksBlock<InMemoryDB>,
+        best: &mut Candidates,
+    ) -> FlashblockDiagnostics {
         let mut info = ExecutionInfo::default();
         let mut deferrals = BlockDeferrals::default();
-        self.ctx
-            .execute_best_transactions(&mut info, &mut deferrals, state, best, &self.limits)
+        state
+            .execute(&self.ctx.evm_config, self.ctx.evm_env.clone(), |state| {
+                self.ctx.execute_best_transactions(
+                    &mut info,
+                    &mut deferrals,
+                    state,
+                    best,
+                    &self.limits,
+                )
+            })
             .expect("build loop succeeds")
     }
 }

@@ -13,7 +13,6 @@ use alloy_consensus::{
     proofs,
 };
 use alloy_eips::{Encodable2718, eip7685::EMPTY_REQUESTS_HASH, merge::BEACON_NONCE};
-use alloy_evm::Database;
 use alloy_primitives::{Address, B256, Bloom, U256, logs_bloom, map::foldhash::HashMap};
 use base_builder_publish::WebSocketPublisher;
 use base_common_chains::Upgrades;
@@ -30,23 +29,20 @@ use base_execution_payload_builder::{
 };
 use base_execution_txpool::AccountStateDiff;
 use base_observability_events::{GlobalTransactionEventWriter, TransactionEventType};
+use evm2::evm::Database;
 use eyre::WrapErr as _;
 use reth_basic_payload_builder::BuildOutcome;
-use reth_evm::{ConfigureEvm, execute::BlockBuilder};
+use reth_evm::{ConfigureEvm, Evm as _, database::StateProviderDatabase};
 use reth_execution_types::ChangedAccount;
 use reth_node_api::{Block, BuiltPayloadExecutedBlock, PayloadBuilderError};
 use reth_payload_primitives::PayloadAttributes;
 use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{
-    BlockExecutionOutput, BlockExecutionResult, HashedPostStateProvider, ProviderError,
-    StateProviderBox, StateRootProvider, StorageRootProvider,
-};
-use reth_revm::{
-    State, database::StateProviderDatabase, db::states::bundle_state::BundleRetention,
+    BlockExecutionOutput, BlockExecutionResult, HashedPostStateProvider, StateProviderBox,
+    StateRootProvider, StorageRootProvider,
 };
 use reth_transaction_pool::TransactionPool;
 use reth_trie::{HashedPostState, updates::TrieUpdates};
-use revm::Database as _;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use tokio::sync::{mpsc, watch};
@@ -54,7 +50,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, metadata::Level, span, warn};
 
 use crate::{
-    BlockDeferrals, BuilderConfig, BuilderMetrics, ExecutionInfo, PayloadBuilder, ResourceLimits,
+    BlockDeferrals, BuilderConfig, BuilderMetrics, ExecutionInfo, FlashblocksBlock, PayloadBuilder,
+    ResourceLimits,
     flashblocks::{
         BasePayloadBuilderCtx, BestFlashblocksTxs, FlashblocksExtraCtx,
         ParkableBestPayloadTransactions, generator::BuildArguments,
@@ -301,8 +298,7 @@ where
 
         // 1. execute the pre steps and seal an early block with that
         let sequencer_tx_start_time = Instant::now();
-        let mut state =
-            State::builder().with_database(cached_reads.as_db_mut(db)).with_bundle_update().build();
+        let mut state = FlashblocksBlock::new(cached_reads.as_db_mut(db));
 
         let mut info = execute_pre_steps(&mut state, &ctx)?;
         let sequencer_tx_time = sequencer_tx_start_time.elapsed();
@@ -320,7 +316,7 @@ where
             let carry_over = resting.begin_block(
                 ctx.parent().hash(),
                 ctx.block_number(),
-                state.transition_state.as_ref(),
+                Some(&state.changes().state_updates()),
             );
             ValidityMetrics::record_resting_carry_over(&carry_over);
             resting
@@ -334,7 +330,7 @@ where
 
         let prev_flashblock_id = self.previous_flashblock_id();
         let (payload, fb_payload, state_diff) = build_block(
-            &mut state,
+            &state,
             &proof_provider,
             &ctx,
             &mut info,
@@ -521,7 +517,7 @@ where
                     "Payload building complete, target flashblock count reached",
                 );
                 return self.finalize_block(
-                    &mut state,
+                    &state,
                     &proof_provider,
                     &ctx,
                     &mut info,
@@ -555,7 +551,7 @@ where
                         "Payload building complete, job cancelled or target flashblock count reached",
                     );
                     return self.finalize_block(
-                        &mut state,
+                        &state,
                         &proof_provider,
                         &ctx,
                         &mut info,
@@ -586,22 +582,20 @@ where
                         &span,
                         "Payload building complete, channel closed or job cancelled",
                     );
-                    return self.finalize_block(&mut state, &proof_provider, &ctx, &mut info, &mut best_txs);
+                    return self.finalize_block(&state, &proof_provider, &ctx, &mut info, &mut best_txs);
                 }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn build_next_flashblock<
-        DB: Database<Error = ProviderError> + std::fmt::Debug + revm::Database,
-    >(
+    async fn build_next_flashblock<DB: Database>(
         &self,
         proof_provider: &mut StateProviderBox,
         ctx: &BasePayloadBuilderCtx,
         info: &mut ExecutionInfo,
         deferrals: &mut BlockDeferrals,
-        state: &mut State<DB>,
+        state: &mut FlashblocksBlock<DB>,
         best_txs: &mut NextBestFlashblocksTxs<Pool>,
         block_cancel: &CancellationToken,
         publish_guard: &parking_lot::Mutex<()>,
@@ -647,21 +641,25 @@ where
         // `prune_transactions` clears sender_info, causing nonce-continuation txs to
         // land in `queued` instead of `pending` since the block isn't sealed yet.
         if !executed_sender_nonces.is_empty() {
-            let changed_accounts: Vec<ChangedAccount> = executed_sender_nonces
-                .iter()
-                .map(|(&address, &nonce)| {
-                    // Fall back to zero balance on error — conservatively parks the tx until the next block resolves it.
-                    let balance = match state.basic(address) {
-                        Ok(Some(info)) => info.balance,
-                        Ok(None) => U256::ZERO,
-                        Err(e) => {
-                            warn!(address = %address, error = %e, "failed to read sender balance from state, defaulting to zero");
-                            U256::ZERO
-                        }
-                    };
-                    ChangedAccount { address, nonce: nonce + 1, balance }
-                })
-                .collect();
+            let changed_accounts: Vec<ChangedAccount> =
+                state.execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                    let db = state.evm.state_db_mut();
+                    executed_sender_nonces
+                        .iter()
+                        .map(|(&address, &nonce)| {
+                            // Fall back to zero balance on error — conservatively parks the tx until the next block resolves it.
+                            let balance = match db.get_account(&address) {
+                                Ok(Some(info)) => info.balance,
+                                Ok(None) => U256::ZERO,
+                                Err(e) => {
+                                    warn!(address = %address, error = %e, "failed to read sender balance from state, defaulting to zero");
+                                    U256::ZERO
+                                }
+                            };
+                            ChangedAccount { address, nonce: nonce + 1, balance }
+                        })
+                        .collect()
+                });
             self.pool.update_accounts(changed_accounts);
         }
 
@@ -684,8 +682,10 @@ where
             tx_execution_time_limit_us: ctx.builder_config.max_execution_time_per_tx_us,
             block_uncompressed_size_limit: ctx.builder_config.max_uncompressed_block_size,
         };
-        let diag = ctx
-            .execute_best_transactions(info, deferrals, state, best_txs, &limits)
+        let diag = state
+            .execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                ctx.execute_best_transactions(info, deferrals, state, best_txs, &limits)
+            })
             .wrap_err("failed to execute best transactions")?;
 
         // Extract last transactions
@@ -1008,15 +1008,12 @@ where
     /// the next block is checked against.
     fn finalize_block<DB>(
         &self,
-        state: &mut State<DB>,
+        state: &FlashblocksBlock<DB>,
         proof_provider: &StateProviderBox,
         ctx: &BasePayloadBuilderCtx,
         info: &mut ExecutionInfo,
         best_txs: &mut NextBestFlashblocksTxs<Pool>,
-    ) -> Result<BaseBuiltPayload, PayloadBuilderError>
-    where
-        DB: Database<Error = ProviderError>,
-    {
+    ) -> Result<BaseBuiltPayload, PayloadBuilderError> {
         let payload = self.finalize_payload(state, proof_provider, ctx, info)?;
         if self.config.resting_predicate_mode.is_enabled() {
             let mut resting = best_txs.take_resting_predicates();
@@ -1029,14 +1026,11 @@ where
     /// Finalize the payload by computing the state root.
     fn finalize_payload<DB>(
         &self,
-        state: &mut State<DB>,
+        state: &FlashblocksBlock<DB>,
         proof_provider: &StateProviderBox,
         ctx: &BasePayloadBuilderCtx,
         info: &mut ExecutionInfo,
-    ) -> Result<BaseBuiltPayload, PayloadBuilderError>
-    where
-        DB: Database<Error = ProviderError>,
-    {
+    ) -> Result<BaseBuiltPayload, PayloadBuilderError> {
         let start_time = Instant::now();
 
         // Build the final block WITH state root computed
@@ -1184,27 +1178,30 @@ struct FlashblocksMetadata {
     new_account_balances: Option<HashMap<Address, U256>>,
 }
 
-pub(crate) fn execute_pre_steps<DB>(
-    state: &mut State<DB>,
+pub(crate) fn execute_pre_steps<DB: Database>(
+    state: &mut FlashblocksBlock<DB>,
     ctx: &BasePayloadBuilderCtx,
-) -> Result<ExecutionInfo, PayloadBuilderError>
-where
-    DB: Database<Error = ProviderError> + std::fmt::Debug + revm::Database,
-{
+) -> Result<ExecutionInfo, PayloadBuilderError> {
     // 1. apply pre-execution changes
-    ctx.evm_config
-        .builder_for_next_block(state, ctx.parent(), ctx.block_env_attributes.clone())
-        .map_err(PayloadBuilderError::other)?
-        .apply_pre_execution_changes()?;
+    let execution_ctx = ctx
+        .evm_config
+        .context_for_next_block(ctx.parent(), ctx.block_env_attributes.clone())
+        .map_err(PayloadBuilderError::other)?;
+    state.apply_pre_execution_changes(
+        &ctx.evm_config,
+        ctx.evm_env.clone(),
+        execution_ctx,
+        &ctx.chain_spec,
+    )?;
 
     // 2. execute sequencer transactions
-    let info = ctx.execute_sequencer_transactions(state)?;
-
-    Ok(info)
+    state.execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+        ctx.execute_sequencer_transactions(state)
+    })
 }
 
 pub(crate) fn build_block<DB, P>(
-    state: &mut State<DB>,
+    state: &FlashblocksBlock<DB>,
     state_provider: &P,
     ctx: &BasePayloadBuilderCtx,
     info: &mut ExecutionInfo,
@@ -1212,13 +1209,10 @@ pub(crate) fn build_block<DB, P>(
     calculate_state_root: bool,
 ) -> Result<(BaseBuiltPayload, FlashblocksPayloadV1, Vec<AccountStateDiff>), PayloadBuilderError>
 where
-    DB: Database<Error = ProviderError> + revm::Database,
     P: StateRootProvider + HashedPostStateProvider + StorageRootProvider + ?Sized,
 {
-    // We use it to preserve state, so we run merge_transitions on transition state at most once
-    let untouched_transition_state = state.transition_state.clone();
     let state_merge_start_time = Instant::now();
-    state.merge_transitions(BundleRetention::Reverts);
+    let bundle_state = state.changes().bundle();
     let state_transition_merge_time = state_merge_start_time.elapsed();
     BuilderMetrics::state_transition_merge_duration().record(state_transition_merge_time);
     BuilderMetrics::state_transition_merge_gauge().set(state_transition_merge_time);
@@ -1259,7 +1253,7 @@ where
         );
         let _state_root_span_guard = state_root_span.enter();
 
-        hashed_state = state_provider.hashed_post_state(&state.bundle_state)?;
+        hashed_state = state_provider.hashed_post_state(&bundle_state)?;
         (state_root, trie_output) =
             state_provider.state_root_with_updates(hashed_state.clone()).inspect_err(|err| {
                 warn!(target: "payload_builder",
@@ -1282,7 +1276,7 @@ where
             // withdrawals root field in block header is used for storage root of L2 predeploy
             // `l2tol1-message-passer`
             Some(
-                isthmus::withdrawals_root(&state.bundle_state, state_provider)
+                isthmus::withdrawals_root(&bundle_state, state_provider)
                     .map_err(PayloadBuilderError::other)?,
             )
         } else if ctx.chain_spec.is_canyon_active_at_timestamp(ctx.attributes().timestamp()) {
@@ -1300,7 +1294,7 @@ where
     let header = Header {
         parent_hash: ctx.parent().hash(),
         ommers_hash: EMPTY_OMMER_ROOT_HASH,
-        beneficiary: ctx.evm_env.block_env.beneficiary,
+        beneficiary: ctx.evm_env.block.beneficiary,
         state_root,
         transactions_root,
         receipts_root,
@@ -1336,12 +1330,10 @@ where
     let recovered_block =
         RecoveredBlock::new_unhashed(block.clone(), info.executed_senders.clone());
 
-    // Read the invalidation diff before take_bundle() empties the bundle state.
     // The builder prunes included transactions itself, so nonce advances are
     // omitted to avoid evicting valid successors promoted in the same lane.
-    let state_diff = AccountStateDiff::collect_for_intra_block(&state.bundle_state);
-    let new_account_balances = state
-        .bundle_state
+    let state_diff = AccountStateDiff::collect_for_intra_block(&bundle_state);
+    let new_account_balances = bundle_state
         .state
         .iter()
         .filter_map(|(address, account)| account.info.as_ref().map(|info| (*address, info.balance)))
@@ -1357,7 +1349,7 @@ where
                 gas_used: info.cumulative_gas_used,
                 blob_gas_used: 0,
             },
-            state: state.take_bundle(),
+            state: bundle_state,
         }),
         hashed_state: Arc::new(hashed_state),
         trie_updates: Arc::new(trie_output),
@@ -1436,10 +1428,6 @@ where
         metadata: serde_json::to_value(&metadata).unwrap_or_default(),
     };
 
-    // We clean bundle and place initial state transaction back
-    state.take_bundle();
-    state.transition_state = untouched_transition_state;
-
     Ok((
         BaseBuiltPayload::new(
             ctx.payload_id(),
@@ -1463,13 +1451,13 @@ mod tests {
     use base_common_flashblocks::{FlashblockId, Metadata};
     use base_execution_chainspec::BaseChainSpec;
     use reth_chainspec::ChainSpec;
+    use reth_evm::database::StateProviderDatabase;
     use reth_execution_cache::{CachedStateProvider, CachedStatus, ExecutionCache, SavedCache};
     use reth_primitives_traits::SealedHeader;
     use reth_provider::{EvmStateProviderBox, StateProvider, noop::NoopProvider};
-    use reth_revm::{State, database::StateProviderDatabase};
 
     use super::{FlashblocksMetadata, build_block};
-    use crate::{ExecutionInfo, flashblocks::context::BasePayloadBuilderCtx};
+    use crate::{ExecutionInfo, FlashblocksBlock, flashblocks::context::BasePayloadBuilderCtx};
 
     /// Creates a minimal [`BaseChainSpec`] with all L1 upgrades through Cancun
     /// active at genesis but **no** inherited rollup upgrades (Bedrock, Canyon,
@@ -1545,11 +1533,11 @@ mod tests {
         let ctx = BasePayloadBuilderCtx::for_test(chain_spec, Arc::clone(&parent));
 
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let state = FlashblocksBlock::new(db);
         let mut info = ExecutionInfo::default();
 
         let (payload, fb_payload, state_diff) = build_block::<_, NoopProvider>(
-            &mut state,
+            &state,
             &NoopProvider::default(),
             &ctx,
             &mut info,
@@ -1584,11 +1572,11 @@ mod tests {
         let ctx = BasePayloadBuilderCtx::for_test(chain_spec, Arc::clone(&parent));
 
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let state = FlashblocksBlock::new(db);
         let mut info = ExecutionInfo::default();
 
         let (payload, _fb_payload, state_diff) = build_block::<_, NoopProvider>(
-            &mut state,
+            &state,
             &NoopProvider::default(),
             &ctx,
             &mut info,
@@ -1625,14 +1613,14 @@ mod tests {
         // Tamper with the EVM block number so it disagrees with parent + 1.
         // parent.number is 0, so the expected block number is 1.
         // Setting it to 99 should trigger the mismatch guard.
-        ctx.evm_env.block_env.number = U256::from(99);
+        ctx.evm_env.block.number = U256::from(99);
 
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let state = FlashblocksBlock::new(db);
         let mut info = ExecutionInfo::default();
 
         let err = build_block::<_, NoopProvider>(
-            &mut state,
+            &state,
             &NoopProvider::default(),
             &ctx,
             &mut info,
@@ -1664,11 +1652,11 @@ mod tests {
         ctx.config.attributes.payload_attributes.parent_beacon_block_root = None;
 
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let state = FlashblocksBlock::new(db);
         let mut info = ExecutionInfo::default();
 
         let err = build_block::<_, NoopProvider>(
-            &mut state,
+            &state,
             &NoopProvider::default(),
             &ctx,
             &mut info,

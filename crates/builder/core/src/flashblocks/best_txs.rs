@@ -7,8 +7,8 @@ use base_execution_payload_builder::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkablePayloadTransactions, RestingPredicates,
 };
 use base_execution_txpool::{BasePooledTx, ValidityConditions, ValidityPredicate};
+use evm2::evm::AccountChanges;
 use reth_payload_util::PayloadTransactions;
-use revm::state::EvmState;
 
 use crate::{
     BuilderMetrics, CounterHandle, RejectionCache, RestingPayloadTransactions,
@@ -252,8 +252,11 @@ where
         }
     }
 
-    fn record_committed_state(&mut self, state: &EvmState) {
-        for transaction_hash in self.resting.woken_by_state(state) {
+    fn record_committed_state<'a>(
+        &mut self,
+        changes: impl IntoIterator<Item = AccountChanges<'a>>,
+    ) {
+        for transaction_hash in self.resting.woken_by_state(changes) {
             self.resting.remove(transaction_hash);
             if self.parked_resting.remove(&transaction_hash) {
                 self.inner.promote(transaction_hash);
@@ -282,14 +285,11 @@ mod tests {
         BaseOrdering, BasePooledTransaction, ParkedBestTransactions, ValidityOperator,
         ValidityPredicate,
     };
+    use evm2::evm::{AccountChanges, AccountInfo, StorageOverlay};
     use reth_payload_util::PayloadTransactions;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::{
         TransactionOrigin, ValidPoolTransaction, identifier::TransactionId, pool::PendingPool,
-    };
-    use revm::{
-        database::TransitionState,
-        state::{Account, EvmState},
     };
 
     use crate::{
@@ -630,8 +630,8 @@ mod tests {
         assert_eq!(pool.pool_size().queued, 3, "nonce-1 txs land in queued due to stale nonce");
 
         // Fix: update_accounts corrects the pool's nonce view, promoting queued -> pending.
-        // U256::MAX balance is fine here — testing_pool has no revm state to read from.
-        // Production code uses state.basic(address) for real balances.
+        // U256::MAX balance is fine here — testing_pool has no EVM state to read from.
+        // Production code reads real balances from the block state.
         let changed_accounts: Vec<ChangedAccount> = senders
             .iter()
             .map(|&address| ChangedAccount { address, nonce: 1, balance: U256::MAX })
@@ -683,11 +683,36 @@ mod tests {
         }
     }
 
-    fn balance_change(address: Address, old: u64, new: u64) -> EvmState {
-        let mut account = Account::default();
-        account.info.balance = U256::from(new);
-        account.original_info_mut().balance = U256::from(old);
-        EvmState::from_iter([(address, account)])
+    /// One account's balance change, owned so tests can lend it as [`AccountChanges`].
+    struct BalanceChange {
+        address: Address,
+        original: AccountInfo,
+        current: AccountInfo,
+        storage: StorageOverlay,
+    }
+
+    impl BalanceChange {
+        fn changes(&self) -> AccountChanges<'_> {
+            AccountChanges {
+                address: self.address,
+                original: Some(&self.original),
+                current: Some(&self.current),
+                created: false,
+                selfdestructed: false,
+                touched: false,
+                code: None,
+                storage: &self.storage,
+            }
+        }
+    }
+
+    fn balance_change(address: Address, old: u64, new: u64) -> BalanceChange {
+        BalanceChange {
+            address,
+            original: AccountInfo::default().with_balance(U256::from(old)),
+            current: AccountInfo::default().with_balance(U256::from(new)),
+            storage: StorageOverlay::default(),
+        }
     }
 
     fn resting_iterator(
@@ -730,13 +755,13 @@ mod tests {
         // does not release it.
         iterator.refresh_iterator(parkable(&pool));
         assert_eq!(*iterator.next(()).unwrap().hash(), *unrelated.hash());
-        iterator.record_committed_state(&balance_change(UNRELATED, 0, 1));
+        iterator.record_committed_state([balance_change(UNRELATED, 0, 1).changes()]);
         iterator.mark_current_committed();
         assert_eq!(iterator.take_resting_stats().parked, 1);
 
         // A commit to the watched balance releases it ahead of lower-priority candidates.
         assert_eq!(*iterator.next(()).unwrap().hash(), *trigger.hash());
-        iterator.record_committed_state(&balance_change(WATCHED, 0, 1));
+        iterator.record_committed_state([balance_change(WATCHED, 0, 1).changes()]);
         iterator.mark_current_committed();
         assert_eq!(*iterator.next(()).unwrap().hash(), *resting.hash());
         iterator.mark_current_committed();
@@ -759,7 +784,7 @@ mod tests {
         iterator.mark_current_committed();
         assert!(iterator.next(()).is_none());
 
-        iterator.record_committed_state(&balance_change(WATCHED, 0, 1));
+        iterator.record_committed_state([balance_change(WATCHED, 0, 1).changes()]);
         assert_eq!(*iterator.next(()).unwrap().hash(), *parent.hash());
         iterator.mark_current_committed();
         assert_eq!(*iterator.next(()).unwrap().hash(), *child.hash());
@@ -776,7 +801,7 @@ mod tests {
 
         let first = iterator.next(()).unwrap();
         park_unsatisfied(&mut iterator, &first);
-        iterator.record_committed_state(&balance_change(WATCHED, 0, 1));
+        iterator.record_committed_state([balance_change(WATCHED, 0, 1).changes()]);
         assert!(iterator.next(()).is_none());
 
         iterator.refresh_iterator(parkable(&pool));
@@ -818,9 +843,9 @@ mod tests {
 
         iterator.refresh_iterator(parkable(&pool));
         assert!(iterator.next(()).is_none());
-        iterator.record_committed_state(&balance_change(WATCHED, 0, 1));
+        iterator.record_committed_state([balance_change(WATCHED, 0, 1).changes()]);
         assert!(iterator.next(()).is_none());
-        iterator.record_committed_state(&balance_change(UNRELATED, 0, 1));
+        iterator.record_committed_state([balance_change(UNRELATED, 0, 1).changes()]);
         assert_eq!(*iterator.next(()).unwrap().hash(), *resting.hash());
     }
 
@@ -899,7 +924,7 @@ mod tests {
         const FINISHED: B256 = B256::repeat_byte(0x01);
         let mut resting = iterator.take_resting_predicates();
         resting.end_block(FINISHED);
-        resting.begin_block(FINISHED, 1, Some(&TransitionState::default()));
+        resting.begin_block(FINISHED, 1, Some(&[]));
         BestFlashblocksTxs::new(parkable(pool), test_rejection_cache())
             .with_resting_predicate_mode(mode)
             .with_resting_predicates(resting)
@@ -917,7 +942,7 @@ mod tests {
         let mut iterator = next_block_iterator(iterator, &pool, RestingPredicateMode::Enforce);
 
         assert_eq!(*iterator.next(()).unwrap().hash(), *trigger.hash());
-        iterator.record_committed_state(&balance_change(WATCHED, 0, 1));
+        iterator.record_committed_state([balance_change(WATCHED, 0, 1).changes()]);
         iterator.mark_current_committed();
         assert_eq!(*iterator.next(()).unwrap().hash(), *resting.hash());
         let stats = iterator.take_resting_stats();

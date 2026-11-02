@@ -20,14 +20,13 @@ mod fixture;
 
 use std::hint::black_box;
 
-use base_builder_core::{RejectionCache, RestingPredicateMode};
+use base_builder_core::{FlashblocksBlock, RejectionCache, RestingPredicateMode};
+use evm2::evm::InMemoryDB;
 use fixture::{BlockTotals, MainnetBlock};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
-use reth_revm::State;
-use revm::database::InMemoryDB;
 
 /// A block ready to build, plus the mode to build it in.
-type Input = (MainnetBlock, State<InMemoryDB>, RejectionCache, RestingPredicateMode);
+type Input = (MainnetBlock, FlashblocksBlock<InMemoryDB>, RejectionCache, RestingPredicateMode);
 
 /// Builds the fixture and the per-block state outside the counted region.
 fn setup(mode: RestingPredicateMode) -> Input {

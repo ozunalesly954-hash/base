@@ -4,22 +4,23 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use alloy_consensus::{Eip658Value, Transaction};
-use alloy_eips::{Encodable2718, Typed2718, eip2718::WithEncoded};
-use alloy_evm::Database;
+use alloy_consensus::{Transaction, transaction::Recovered};
+use alloy_eips::{Encodable2718, Typed2718};
 #[cfg(any(test, feature = "test-utils"))]
 use alloy_primitives::B256;
 use alloy_primitives::{Address, BlockHash, Bytes, TxHash, U256};
 use alloy_rpc_types_eth::Withdrawals;
-use base_common_chains::Upgrades;
-use base_common_consensus::{BaseReceipt, BaseTransactionSigned, DepositReceipt, OpTxType};
-use base_common_evm::{BaseReceiptBuilder, BaseSpecId, Eip8130CommittedPhases, L1BlockInfo};
+use base_common_chains::{BaseUpgrade, BaseUpgradeExt, Upgrades};
+use base_common_consensus::{BaseReceipt, BaseTransactionSigned, Predeploys};
+use base_common_evm2::{BaseExecutedTx, BaseTxEnvelope as BaseTxEnv, L1Block};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_eip8130::IntrinsicGas;
-use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
+use base_execution_evm::{
+    BaseEvmConfig, BaseEvmEnv, BaseInvalidTxError, BaseNextBlockEnvAttributes,
+};
 use base_execution_payload_builder::{
     BasePayloadBuilderAttributes, BuilderMetrics as SharedBuilderMetrics, CoinbaseTipAffordability,
-    ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
+    StateView, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
     error::BasePayloadBuilderError,
 };
 use base_execution_txpool::{
@@ -27,25 +28,24 @@ use base_execution_txpool::{
     estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::TransactionEventType;
+use evm2::TxResultWithState;
 use reth_basic_payload_builder::PayloadConfig;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
-use reth_evm::{
-    ConfigureEvm, Evm, EvmEnv, EvmError, InvalidTxError, eth::receipt_builder::ReceiptBuilderCtx,
-};
+#[cfg(any(test, feature = "test-utils"))]
+use reth_evm::ConfigureEvm;
+use reth_evm::{Evm as _, EvmEnv, InvalidTxError};
 use reth_node_api::PayloadBuilderError;
 use reth_payload_builder::PayloadId;
 use reth_payload_primitives::PayloadAttributes;
 use reth_primitives_traits::{InMemorySize, SealedHeader, SignedTransaction};
-use reth_revm::{State, context::Block};
 use reth_transaction_pool::{BestTransactionsAttributes, PoolTransaction};
-use revm::{DatabaseCommit, context::result::ResultAndState, interpreter::as_u64_saturated};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, debug, span, trace, warn};
 
 use crate::{
     BlockDeferrals, BuilderConfig, BuilderMetrics, ExecutionInfo, ExecutionMeteringLimitExceeded,
-    ParkedPredicateIndex, PayloadTxsBounds, PredicateReadRecorder, ResourceLimits,
+    FlashblockState, ParkedPredicateIndex, PayloadTxsBounds, PredicateReadRecorder, ResourceLimits,
     StateChangeEffects, TxResources, TxnExecutionError, TxnOutcome, ValidityPredicateEvaluation,
     transaction_events::{
         BuilderAcceptedEventData, BuilderDeferredEventData, BuilderExpiredEventData,
@@ -260,7 +260,7 @@ pub struct BasePayloadBuilderCtx {
     /// How to build the payload.
     pub config: PayloadConfig<BasePayloadBuilderAttributes<BaseTransactionSigned>>,
     /// Evm Settings
-    pub evm_env: EvmEnv<BaseSpecId>,
+    pub evm_env: BaseEvmEnv,
     /// Block env attributes for the current block.
     pub block_env_attributes: BaseNextBlockEnvAttributes,
     /// Marker to check whether the job has been cancelled.
@@ -318,23 +318,23 @@ impl BasePayloadBuilderCtx {
     /// Returns the block gas limit to target.
     pub fn block_gas_limit(&self) -> u64 {
         self.builder_config.gas_limit_config.gas_limit().unwrap_or_else(|| {
-            self.attributes().gas_limit.unwrap_or(self.evm_env.block_env.gas_limit)
+            self.attributes().gas_limit.unwrap_or(self.evm_env.block.gas_limit.saturating_to())
         })
     }
 
     /// Returns the block number for the block.
     pub fn block_number(&self) -> u64 {
-        as_u64_saturated!(self.evm_env.block_env.number)
+        self.evm_env.block.number.saturating_to()
     }
 
     /// Returns the current base fee
-    pub const fn base_fee(&self) -> u64 {
-        self.evm_env.block_env.basefee
+    pub fn base_fee(&self) -> u64 {
+        self.evm_env.block_base_fee()
     }
 
     /// Returns the current blob gas price.
     pub fn get_blob_gasprice(&self) -> Option<u64> {
-        self.evm_env.block_env.blob_gasprice().map(|gasprice| gasprice as u64)
+        Some(self.evm_env.block_blob_base_fee())
     }
 
     /// Returns the blob fields for the header.
@@ -479,40 +479,9 @@ pub(crate) struct DecisionContext<'a> {
 }
 
 impl BasePayloadBuilderCtx {
-    /// Constructs a receipt for the given transaction.
-    ///
-    /// `eip8130_committed_phases` is the count taken from [`Eip8130CommittedPhases`] right after
-    /// the transaction executed; it is only used for EIP-8130 receipts.
-    pub fn build_receipt<E: Evm>(
-        &self,
-        ctx: ReceiptBuilderCtx<'_, OpTxType, E>,
-        deposit_nonce: Option<u64>,
-        eip8130_committed_phases: u64,
-    ) -> BaseReceipt {
-        let receipt_builder = self.evm_config.block_executor_factory().receipt_builder();
-        match receipt_builder.build_receipt(ctx, eip8130_committed_phases) {
-            Ok(receipt) => receipt,
-            Err(ctx) => {
-                let receipt = alloy_consensus::Receipt {
-                    // Success flag was added in `EIP-658: Embedding transaction status code
-                    // in receipts`.
-                    status: Eip658Value::Eip658(ctx.result.is_success()),
-                    cumulative_gas_used: ctx.cumulative_gas_used,
-                    logs: ctx.result.into_logs(),
-                };
-
-                receipt_builder.build_deposit_receipt(DepositReceipt {
-                    inner: receipt,
-                    deposit_nonce,
-                    // The deposit receipt version was introduced in Canyon to indicate an
-                    // update to how receipt hashes should be computed
-                    // when set. The state transition process ensures
-                    // this is only set for post-Canyon deposit
-                    // transactions.
-                    deposit_receipt_version: self.is_canyon_active().then_some(1),
-                })
-            }
-        }
+    /// Returns the Base upgrade active for the payload.
+    pub fn upgrade(&self) -> BaseUpgrade {
+        BaseUpgrade::from_timestamp(&*self.chain_spec, self.attributes().timestamp())
     }
 
     /// Executes all sequencer transactions that are included in the payload attributes.
@@ -528,12 +497,10 @@ impl BasePayloadBuilderCtx {
     /// errors, so the historical skip-and-continue behavior is preserved.
     pub(super) fn execute_sequencer_transactions(
         &self,
-        db: &mut State<impl Database>,
+        state: &mut FlashblockState<'_>,
     ) -> Result<ExecutionInfo, PayloadBuilderError> {
         let mut info = ExecutionInfo::with_capacity(self.attributes().transactions.len());
         let no_tx_pool = self.attributes().no_tx_pool;
-
-        let mut evm = self.evm_config.evm_with_env(&mut *db, self.evm_env.clone());
 
         for sequencer_tx in &self.attributes().transactions {
             // A sequencer's block should never contain blob transactions.
@@ -543,24 +510,25 @@ impl BasePayloadBuilderCtx {
                 ));
             }
 
-            // Convert the transaction to a [Recovered<TransactionSigned>]. This is
-            // purely for the purposes of utilizing the `evm_config.tx_env`` function.
             // Deposit transactions do not have signatures, so if the tx is a deposit, this
             // will just pull in its `from` address.
             let sequencer_tx = sequencer_tx.value().try_clone_into_recovered().map_err(|_| {
                 PayloadBuilderError::other(BasePayloadBuilderError::TransactionEcRecoverFailed)
             })?;
+            let is_deposit = sequencer_tx.is_deposit();
 
-            // Cache the depositor account prior to the state transition for the deposit nonce.
+            // Read the depositor account prior to the state transition for the deposit nonce.
             //
             // Note that this *only* needs to be done post-regolith upgrade, as deposit nonces
             // were not introduced in Bedrock. In addition, regular transactions don't have deposit
             // nonces, so we don't need to touch the DB for those.
-            let depositor_nonce = (self.is_regolith_active() && sequencer_tx.is_deposit())
+            let depositor_nonce = (self.is_regolith_active() && is_deposit)
                 .then(|| {
-                    evm.db_mut()
-                        .load_cache_account(sequencer_tx.signer())
-                        .map(|acc| acc.account_info().unwrap_or_default().nonce)
+                    state
+                        .evm
+                        .state_mut()
+                        .account_info_untracked(&sequencer_tx.signer())
+                        .map(|account| account.map(|info| info.nonce).unwrap_or_default())
                 })
                 .transpose()
                 .map_err(|_| {
@@ -569,60 +537,62 @@ impl BasePayloadBuilderCtx {
                     ))
                 })?;
 
-            let ResultAndState { result, state } = match evm.transact(&sequencer_tx) {
-                Ok(res) => res,
-                Err(err) => {
-                    if err.is_invalid_tx_err() && !no_tx_pool {
+            let tx_encoded = sequencer_tx.encoded_2718();
+            let tx_env = Recovered::new_unchecked(
+                BaseTxEnv::from_signed(sequencer_tx.inner().clone(), tx_encoded.clone().into()),
+                sequencer_tx.signer(),
+            );
+            let result = match state.evm.transact(&tx_env) {
+                Ok(executed) => executed.detach(),
+                Err(err) => match BaseInvalidTxError::try_from(err) {
+                    Ok(err) if !no_tx_pool => {
                         trace!(target: "payload_builder", %err, ?sequencer_tx, "Error in sequencer transaction, skipping.");
                         continue;
                     }
-                    // Either a fatal execution error, or an invalid-tx error from an
-                    // attribute-derived (`no_tx_pool=true`) transaction list. The latter must
-                    // be fatal so the EL rejects the payload exactly like the proof executor
-                    // does.
-                    return Err(PayloadBuilderError::EvmExecutionError(Box::new(err)));
-                }
+                    // An invalid-tx error from an attribute-derived (`no_tx_pool=true`)
+                    // transaction list must be fatal so the EL rejects the payload exactly like
+                    // the proof executor does.
+                    Ok(err) => return Err(PayloadBuilderError::EvmExecutionError(Box::new(err))),
+                    Err(err) => return Err(PayloadBuilderError::EvmExecutionError(Box::new(err))),
+                },
             };
-            let eip8130_committed_phases = Eip8130CommittedPhases::take();
 
             // add gas used by the transaction to cumulative gas used, before creating the receipt
-            let gas_used = result.tx_gas_used();
-            info.cumulative_gas_used += gas_used;
+            info.cumulative_gas_used += result.result.tx_gas_used();
 
-            if !sequencer_tx.is_deposit() {
-                info.cumulative_da_bytes_used += base_common_flz::tx_estimated_size_fjord_bytes(
-                    sequencer_tx.encoded_2718().as_slice(),
-                );
-                info.cumulative_uncompressed_bytes += sequencer_tx.encode_2718_len() as u64;
+            if !is_deposit {
+                info.cumulative_da_bytes_used +=
+                    base_common_flz::tx_estimated_size_fjord_bytes(&tx_encoded);
+                info.cumulative_uncompressed_bytes += tx_encoded.len() as u64;
             }
 
-            let ctx = ReceiptBuilderCtx {
-                tx_type: sequencer_tx.tx_type(),
-                evm: &evm,
+            let executed = BaseExecutedTx {
                 result,
-                state: &state,
-                cumulative_gas_used: info.cumulative_gas_used,
+                ty: sequencer_tx.ty(),
+                deposit_nonce: depositor_nonce,
+                da_footprint: 0,
+                is_deposit,
             };
-
-            info.receipts.push(self.build_receipt(ctx, depositor_nonce, eip8130_committed_phases));
-
-            // commit changes
-            evm.db_mut().commit(state);
+            let (receipt, changes) =
+                executed.into_receipt(info.cumulative_gas_used, self.is_canyon_active());
+            info.receipts.push(receipt);
+            state.commit(changes);
 
             // append sender and transaction to the respective lists
             info.executed_senders.push(sequencer_tx.signer());
             info.executed_transactions.push(sequencer_tx.into_inner());
         }
 
-        let da_footprint_gas_scalar = self
-            .chain_spec
-            .is_jovian_active_at_timestamp(self.attributes().timestamp())
-            .then(|| {
-                L1BlockInfo::fetch_da_footprint_gas_scalar(evm.db_mut())
-                    .expect("DA footprint should always be available from the database post jovian")
-            });
-
-        info.da_footprint_scalar = da_footprint_gas_scalar;
+        info.da_footprint_scalar = self.is_jovian_active().then(|| {
+            let db = state.evm.state_db_mut();
+            L1Block::read_fee_params(self.upgrade(), |slot| {
+                db.get_storage(&Predeploys::L1_BLOCK_INFO, &slot)
+            })
+            .ok()
+            .and_then(|params| params.da_footprint_gas_scalar)
+            .expect("DA footprint should always be available from the database post jovian")
+            .saturating_to::<u16>()
+        });
 
         Ok(info)
     }
@@ -739,7 +709,7 @@ impl BasePayloadBuilderCtx {
         &self,
         info: &mut ExecutionInfo,
         deferrals: &mut BlockDeferrals,
-        db: &mut State<impl Database>,
+        state: &mut FlashblockState<'_>,
         best_txs: &mut impl PayloadTxsBounds,
         limits: &ResourceLimits,
     ) -> Result<FlashblockDiagnostics, PayloadBuilderError> {
@@ -755,7 +725,6 @@ impl BasePayloadBuilderCtx {
         let mut predicate_bucket_wakeups: u64 = 0;
 
         let min_tx_index = info.executed_transactions.len() as u64;
-        let mut evm = self.evm_config.evm_with_env(&mut *db, self.evm_env.clone());
 
         debug!(
             target: "payload_builder",
@@ -766,12 +735,11 @@ impl BasePayloadBuilderCtx {
             execution_metering_mode = ?self.builder_config.execution_metering_mode,
         );
 
-        let block_number = as_u64_saturated!(self.evm_env.block_env.number);
+        let block_number = self.block_number();
         let block_timestamp = self.attributes().timestamp();
-        let mut coinbase_tip_affordability = CoinbaseTipAffordability::load(
-            evm.db_mut(),
-            block_number,
-            self.evm_env.cfg_env.spec,
+        let coinbase_tip_affordability = CoinbaseTipAffordability::load(
+            state.evm.state_db_mut(),
+            self.upgrade(),
             u128::from(base_fee),
         );
         let payload_id = self.payload_id().to_string();
@@ -845,8 +813,10 @@ impl BasePayloadBuilderCtx {
             let blocking_predicate = if has_validity_predicates {
                 validity_candidates_evaluated += 1;
                 match Self::accumulate_elapsed(&mut predicate_eval_total, || {
-                    let mut recorder =
-                        PredicateReadRecorder::new(&mut **evm.db_mut(), &mut info.predicate_loads);
+                    let mut recorder = PredicateReadRecorder::new(
+                        state.evm.state_db_mut(),
+                        &mut info.predicate_loads,
+                    );
                     ValidityPredicateEvaluation::evaluate(
                         tx.validity_conditions(),
                         &mut recorder,
@@ -963,7 +933,8 @@ impl BasePayloadBuilderCtx {
 
             if self.builder_config.manifest_precheck_enabled
                 && let Some(manifest) = tx.watch_manifest()
-                && let Err(stale) = manifest.revalidate(evm.db_mut(), block_timestamp)
+                && let Err(stale) =
+                    manifest.revalidate(&mut StateView(state.evm.state_db_mut()), block_timestamp)
             {
                 trace!(
                     target: "payload_builder",
@@ -1025,7 +996,8 @@ impl BasePayloadBuilderCtx {
                 None => 0,
             };
 
-            if coinbase_tip_affordability.unaffordable(tx, tx_payer_auth, evm.db_mut()) {
+            if coinbase_tip_affordability.unaffordable(tx, tx_payer_auth, state.evm.state_db_mut())
+            {
                 trace!(
                     target: "payload_builder",
                     tx_hash = ?tx_hash,
@@ -1242,76 +1214,75 @@ impl BasePayloadBuilderCtx {
             let _tx_span_guard = tx_span.enter();
 
             let execution_start_time = Instant::now();
-            let ResultAndState { result, state } = match evm
-                .transact(WithEncoded::new(tx_encoded, tx))
+            let tx_env = Recovered::new_unchecked(
+                BaseTxEnv::from_signed((*tx.inner()).clone(), tx_encoded.into()),
+                tx.signer(),
+            );
+            let TxResultWithState { result, pending_state: changes, .. } = match state
+                .evm
+                .transact(&tx_env)
             {
-                Ok(res) => res,
+                Ok(executed) => executed.detach(),
                 Err(err) => {
-                    if let Some(err) = err.as_invalid_tx_err() {
-                        if err.is_nonce_too_low() {
-                            // if the nonce is too low, we can skip this transaction
-                            let diag_err = TxnExecutionError::NonceTooLow;
-                            diag.record_rejection(&diag_err);
-                            let priority_fee =
-                                tx.effective_tip_per_gas(base_fee).unwrap_or(0) as f64;
-                            record_rejected_tx_priority_fee(&diag_err, priority_fee);
-                            self.emit_builder_decision_event(
-                                &payload_id,
-                                TransactionEventType::BuilderRejected,
-                                tx_hash,
-                                Some(ordering_position),
-                                || {
-                                    BuilderRejectedEventData::from_error(
-                                        &diag_err,
-                                        info,
-                                        limits,
-                                        Some(&tx_resources),
-                                    )
-                                },
-                            );
-                            log_txn(Err(diag_err));
-                            trace!(target: "payload_builder", %err, ?tx, "skipping nonce too low transaction");
-                            best_txs.mark_current_committed();
-                        } else {
-                            // if the transaction is invalid, we can skip it and all of its
-                            // descendants
-                            let diag_err = TxnExecutionError::InternalError(err.clone());
-                            diag.record_rejection(&diag_err);
-                            let priority_fee =
-                                tx.effective_tip_per_gas(base_fee).unwrap_or(0) as f64;
-                            record_rejected_tx_priority_fee(&diag_err, priority_fee);
-                            self.emit_builder_decision_event(
-                                &payload_id,
-                                TransactionEventType::BuilderRejected,
-                                tx_hash,
-                                Some(ordering_position),
-                                || {
-                                    BuilderRejectedEventData::from_error(
-                                        &diag_err,
-                                        info,
-                                        limits,
-                                        Some(&tx_resources),
-                                    )
-                                },
-                            );
-                            log_txn(Err(diag_err));
-                            trace!(target: "payload_builder", %err, ?tx, "skipping invalid transaction and its descendants");
-                            Self::skip_current(
-                                best_txs,
-                                tx.signer(),
-                                tx.nonce(),
-                                replay_independent,
-                            );
+                    let err = match BaseInvalidTxError::try_from(err) {
+                        Ok(err) => err,
+                        Err(err) => {
+                            // this is an error that we should treat as fatal for this attempt
+                            log_txn(Err(TxnExecutionError::EvmError));
+                            return Err(PayloadBuilderError::evm(err));
                         }
-
-                        continue;
+                    };
+                    if err.is_nonce_too_low() {
+                        // if the nonce is too low, we can skip this transaction
+                        let diag_err = TxnExecutionError::NonceTooLow;
+                        diag.record_rejection(&diag_err);
+                        let priority_fee = tx.effective_tip_per_gas(base_fee).unwrap_or(0) as f64;
+                        record_rejected_tx_priority_fee(&diag_err, priority_fee);
+                        self.emit_builder_decision_event(
+                            &payload_id,
+                            TransactionEventType::BuilderRejected,
+                            tx_hash,
+                            Some(ordering_position),
+                            || {
+                                BuilderRejectedEventData::from_error(
+                                    &diag_err,
+                                    info,
+                                    limits,
+                                    Some(&tx_resources),
+                                )
+                            },
+                        );
+                        log_txn(Err(diag_err));
+                        trace!(target: "payload_builder", %err, ?tx, "skipping nonce too low transaction");
+                        best_txs.mark_current_committed();
+                    } else {
+                        // if the transaction is invalid, we can skip it and all of its
+                        // descendants
+                        let diag_err = TxnExecutionError::InternalError(err.clone());
+                        diag.record_rejection(&diag_err);
+                        let priority_fee = tx.effective_tip_per_gas(base_fee).unwrap_or(0) as f64;
+                        record_rejected_tx_priority_fee(&diag_err, priority_fee);
+                        self.emit_builder_decision_event(
+                            &payload_id,
+                            TransactionEventType::BuilderRejected,
+                            tx_hash,
+                            Some(ordering_position),
+                            || {
+                                BuilderRejectedEventData::from_error(
+                                    &diag_err,
+                                    info,
+                                    limits,
+                                    Some(&tx_resources),
+                                )
+                            },
+                        );
+                        log_txn(Err(diag_err));
+                        trace!(target: "payload_builder", %err, ?tx, "skipping invalid transaction and its descendants");
+                        Self::skip_current(best_txs, tx.signer(), tx.nonce(), replay_independent);
                     }
-                    // this is an error that we should treat as fatal for this attempt
-                    log_txn(Err(TxnExecutionError::EvmError));
-                    return Err(PayloadBuilderError::evm(err));
+                    continue;
                 }
             };
-            let eip8130_committed_phases = Eip8130CommittedPhases::take();
 
             let execution_time = execution_start_time.elapsed();
 
@@ -1322,8 +1293,9 @@ impl BasePayloadBuilderCtx {
             BuilderMetrics::tx_byte_size().record(tx.inner().size() as f64);
 
             // Record state modification counts (trie work proxy)
-            let accounts_modified = state.len();
-            let storage_slots_modified: usize = state.values().map(|a| a.storage.len()).sum();
+            let accounts_modified = changes.account_changes().count();
+            let storage_slots_modified: usize =
+                changes.account_changes().map(|account| account.storage.slots.len()).sum();
             BuilderMetrics::tx_accounts_modified().record(accounts_modified as f64);
             BuilderMetrics::tx_storage_slots_modified().record(storage_slots_modified as f64);
 
@@ -1404,31 +1376,31 @@ impl BasePayloadBuilderCtx {
                     )
                 },
             );
-            // Push transaction changeset and calculate header bloom filter for receipt.
-            let ctx = ReceiptBuilderCtx {
-                tx_type: tx.tx_type(),
-                evm: &evm,
-                result,
-                state: &state,
-                cumulative_gas_used: info.cumulative_gas_used,
+            let state_change_effects = if predicate_index.is_empty() {
+                StateChangeEffects::default()
+            } else {
+                predicate_index.affected_by_state(changes.account_changes())
             };
-            info.receipts.push(self.build_receipt(ctx, None, eip8130_committed_phases));
+            predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
+            best_txs.record_committed_state(changes.account_changes());
+
+            let executed = BaseExecutedTx {
+                result: TxResultWithState { result, pending_state: changes, ..Default::default() },
+                ty: tx.ty(),
+                deposit_nonce: None,
+                da_footprint: 0,
+                is_deposit: false,
+            };
+            let (receipt, changes) =
+                executed.into_receipt(info.cumulative_gas_used, self.is_canyon_active());
+            info.receipts.push(receipt);
             // The tip is a phase-0 transfer, so it is revenue only if that phase
             // committed; a reverted or policy-blocked phase pays nothing.
             let coinbase_tip = coinbase_tip.filter(|_| {
                 matches!(info.receipts.last(), Some(BaseReceipt::Eip8130(receipt)) if receipt.phase_committed(0))
             });
 
-            let state_change_effects = if predicate_index.is_empty() {
-                StateChangeEffects::default()
-            } else {
-                predicate_index.affected_by_state(&state)
-            };
-            predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
-            best_txs.record_committed_state(&state);
-
-            // commit changes
-            evm.db_mut().commit(state);
+            state.commit(changes);
 
             // Release the committed transaction's lane before promoting predicate-unblocked heads.
             best_txs.mark_current_committed();
@@ -1462,7 +1434,7 @@ impl BasePayloadBuilderCtx {
                 let blocking_predicate =
                     match Self::accumulate_elapsed(&mut predicate_eval_total, || {
                         let mut recorder = PredicateReadRecorder::new(
-                            &mut **evm.db_mut(),
+                            state.evm.state_db_mut(),
                             &mut info.predicate_loads,
                         );
                         ValidityPredicateEvaluation::evaluate(
@@ -1698,17 +1670,18 @@ mod tests {
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_txpool::BasePooledTransaction;
     use reth_chainspec::ChainSpec;
+    use reth_evm::database::StateProviderDatabase;
     use reth_payload_util::PayloadTransactions;
     use reth_primitives_traits::{Recovered, SealedHeader, WithEncoded};
     use reth_provider::{StateProvider, noop::NoopProvider};
-    use reth_revm::{State, database::StateProviderDatabase};
     use reth_transaction_pool::{
         TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
     };
 
     use super::*;
     use crate::{
-        ParkablePayloadTransactions, RestingPayloadTransactions, test_utils::sign_base_tx,
+        FlashblocksBlock, ParkablePayloadTransactions, RestingPayloadTransactions,
+        test_utils::sign_base_tx,
     };
 
     fn test_builder_context() -> BasePayloadBuilderCtx {
@@ -1895,18 +1868,20 @@ mod tests {
         let ctx = test_builder_context();
         let mut best_txs = LimitRejectionTransactions::new(0, 2, ctx.cancel.clone());
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let mut block = FlashblocksBlock::new(db);
         let mut info = ExecutionInfo::default();
         let limits = ResourceLimits { block_gas_limit: 0, ..Default::default() };
 
-        let diagnostics = ctx
-            .execute_best_transactions(
-                &mut info,
-                &mut BlockDeferrals::default(),
-                &mut state,
-                &mut best_txs,
-                &limits,
-            )
+        let diagnostics = block
+            .execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                ctx.execute_best_transactions(
+                    &mut info,
+                    &mut BlockDeferrals::default(),
+                    state,
+                    &mut best_txs,
+                    &limits,
+                )
+            })
             .expect("cancelled selection should succeed");
 
         assert!(diagnostics.cancelled);
@@ -1924,18 +1899,20 @@ mod tests {
         let mut best_txs =
             LimitRejectionTransactions::new(WITHIN_LIMIT, OVER_LIMIT, ctx.cancel.clone());
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let mut block = FlashblocksBlock::new(db);
         let mut info = ExecutionInfo::default();
         let limits = ResourceLimits { block_gas_limit: 0, ..Default::default() };
 
-        let diagnostics = ctx
-            .execute_best_transactions(
-                &mut info,
-                &mut BlockDeferrals::default(),
-                &mut state,
-                &mut best_txs,
-                &limits,
-            )
+        let diagnostics = block
+            .execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                ctx.execute_best_transactions(
+                    &mut info,
+                    &mut BlockDeferrals::default(),
+                    state,
+                    &mut best_txs,
+                    &limits,
+                )
+            })
             .expect("cancelled selection should succeed");
 
         assert!(diagnostics.cancelled);
@@ -2076,8 +2053,8 @@ mod tests {
     #[test]
     fn execute_sequencer_transactions_propagates_invalid_tx_when_no_tx_pool() {
         // A randomly-generated signer with no balance in the (empty) NoopProvider state.
-        // Any non-deposit transfer attempt will fail validation with
-        // `InvalidTransaction::LackOfFundForMaxFee` — an `is_invalid_tx_err()` outcome.
+        // Any non-deposit transfer attempt fails validation for lack of funds — an invalid-tx
+        // outcome.
         let signer = PrivateKeySigner::random();
         let tx = TxEip1559 {
             chain_id: 901,
@@ -2101,9 +2078,10 @@ mod tests {
         ctx.config.attributes.transactions = vec![with_encoded];
 
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
-        let err = ctx
-            .execute_sequencer_transactions(&mut state)
+        let err = FlashblocksBlock::new(db)
+            .execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                ctx.execute_sequencer_transactions(state)
+            })
             .expect_err("invalid sequencer tx must fail when no_tx_pool=true");
         assert!(
             matches!(err, PayloadBuilderError::EvmExecutionError(_)),
@@ -2115,9 +2093,10 @@ mod tests {
         // accidentally tightening the legacy code path along with the strict one.
         ctx.config.attributes.no_tx_pool = false;
         let db = StateProviderDatabase::new(NoopProvider::default().into_evm_state_provider());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
-        let info = ctx
-            .execute_sequencer_transactions(&mut state)
+        let info = FlashblocksBlock::new(db)
+            .execute(&ctx.evm_config, ctx.evm_env.clone(), |state| {
+                ctx.execute_sequencer_transactions(state)
+            })
             .expect("invalid pre-include is skipped when no_tx_pool=false");
         assert_eq!(info.cumulative_gas_used, 0, "skipped tx should not consume gas");
         assert!(info.receipts.is_empty(), "skipped tx should not produce a receipt");
