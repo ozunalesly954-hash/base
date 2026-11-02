@@ -318,7 +318,9 @@ impl BasePayloadBuilderCtx {
     /// Returns the block gas limit to target.
     pub fn block_gas_limit(&self) -> u64 {
         self.builder_config.gas_limit_config.gas_limit().unwrap_or_else(|| {
-            self.attributes().gas_limit.unwrap_or(self.evm_env.block.gas_limit.saturating_to())
+            self.attributes()
+                .gas_limit
+                .unwrap_or_else(|| self.evm_env.block.gas_limit.saturating_to())
         })
     }
 
@@ -1215,7 +1217,7 @@ impl BasePayloadBuilderCtx {
 
             let execution_start_time = Instant::now();
             let tx_env = Recovered::new_unchecked(
-                BaseTxEnv::from_signed((*tx.inner()).clone(), tx_encoded.into()),
+                BaseTxEnv::from_signed((*tx.inner()).clone(), tx_encoded),
                 tx.signer(),
             );
             let TxResultWithState { result, pending_state: changes, .. } = match state

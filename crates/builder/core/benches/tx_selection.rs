@@ -70,7 +70,7 @@ impl BalanceChange {
         }
     }
 
-    fn changes(&self) -> [AccountChanges<'_>; 1] {
+    const fn changes(&self) -> [AccountChanges<'_>; 1] {
         [AccountChanges {
             address: self.address,
             original: Some(&self.original),
