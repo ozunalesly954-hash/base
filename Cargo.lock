@@ -6446,6 +6446,7 @@ dependencies = [
  "base-builder-multiplex",
  "base-common-chains",
  "base-common-consensus",
+ "base-common-eip8130",
  "base-common-flashblocks",
  "base-common-genesis",
  "base-common-network",
