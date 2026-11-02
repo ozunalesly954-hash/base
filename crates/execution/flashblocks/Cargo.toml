@@ -90,8 +90,4 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 
 [features]
 default = [ "metrics" ]
-metrics = [
-	"base-metrics/metrics",
-	"dep:metrics",
-	"reth-evm/metrics",
-]
+metrics = [ "base-metrics/metrics", "dep:metrics", "reth-evm/metrics" ]
