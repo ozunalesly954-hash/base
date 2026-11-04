@@ -49,6 +49,12 @@ pub use validity::{
     ValidityPredicateError, ValidityPredicateKind, deserialize_bounded_predicates,
 };
 
+mod predicate_index;
+pub use predicate_index::{
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkedPredicateIndex, StateChangeEffects,
+    ValidityPredicateEvaluation, ValidityPredicateKey,
+};
+
 mod block_expiry;
 pub use block_expiry::{BlockExpiryIndex, ExpiryPosition, FlashblockExpiry};
 
