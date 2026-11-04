@@ -180,6 +180,58 @@ Occupancy is published as `txpool.validity.pool_transactions` and
 replacements that crossed a store boundary as
 `txpool.validity.cross_store_replaced{direction}`.
 
+### Dormant validity transactions
+
+Validity transactions can wait in the pool for a long time for a predicate to
+hold. Dormancy keeps the ones that cannot run yet out of the best-transactions
+snapshot, so each build pays for ready transactions only. The build loop still
+evaluates every predicate before inclusion: dormancy only decides what the
+builder sees, never what it may include.
+
+**Eligibility.** Only a nonce-free validity transaction, or the root of a
+validity lane anchored at canonical state, can be dormant. The root is the
+transaction at the lane's canonical nonce; a lane whose cursor relies on another
+store's pending run (`lanes_ahead_of_state`) is not anchored. A dormant root
+takes its whole lane out of the snapshot, together with the standard
+transactions bridged behind that lane. Other lane members are never dormant.
+Removal, replacement, eviction and expiry treat a dormant transaction like any
+other pooled transaction, and a lane whose root changes is ready again.
+
+**Classification.** Admission inserts a transaction as ready and queues it.
+After each canonical block, the canonical state-diff maintenance task evaluates
+queued and woken transactions against the latest state, outside the admission
+lock, for the next block number. A transaction is dormant when its block-number
+lower bound or one of its balance, nonce or storage predicates fails; it is
+indexed under that one blocking predicate. Flashblock-index predicates never
+make a transaction dormant, and a transaction whose block bounds have already
+passed is left to block expiry. Results are installed only if no wake happened
+since the evaluation started; otherwise the transactions stay ready and are
+queued again.
+
+**Wakes.** A wake makes a dormant transaction ready and queues it for
+re-evaluation, which parks it again under whichever predicate still fails.
+- A canonical block wakes the transactions whose blocking location changed in a
+  way that can satisfy the predicate, and those whose block-number bound the
+  next block reaches. Empty blocks still advance the head.
+- A reorg or a gap in the canonical-state feed wakes every dormant transaction.
+- The native builder reports the writes it makes before selection (deposits and
+  system calls) and the state of each sealed block. Reports only wake. Until
+  the canonical block with that number is applied, a transaction whose blocking
+  location a report touched is not parked; past 65,536 remembered locations, or
+  after a report that destroyed an account, nothing is parked until then.
+- A canary re-evaluates up to 64 dormant transactions per canonical block. One
+  that matches is woken and counted as a false dormancy.
+
+Every failure mode errs toward ready: a stale evaluation, a state read error,
+an overflowing fence or an unknown feed position leaves transactions ready.
+
+**Modes.** `--rollup.validity-dormancy off|enforce`, default `off`. `off`
+classifies nothing and builds the same snapshot as before. `enforce` keeps
+dormant transactions out of the snapshot. Metrics:
+`txpool.validity.dormant_transactions` (gauge),
+`txpool.validity.dormant_wakes` (histogram, per canonical block), and
+`txpool.validity.false_dormancy` (counter).
+
 ## Usage
 
 Add the dependency to your `Cargo.toml`:
