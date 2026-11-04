@@ -24,7 +24,12 @@ use reth_transaction_pool::{
     pool::{AddedTransactionState, QueuedReason},
 };
 
-use crate::{BasePooledTx, BestTransactionPriority, best::MergeSource};
+use crate::{
+    AccountTransition, BasePooledTx, BestTransactionPriority, DormancyClassification,
+    PredicateContext, ValidityDormancyMode, ValidityPredicate,
+    best::MergeSource,
+    dormancy::{Dormancy, DormantSlot},
+};
 
 /// A finite channel: `(sender, nonce_key)`.
 pub(crate) type LaneId = (Address, U256);
@@ -176,6 +181,13 @@ impl<T: BasePooledTx> NonceLane<T> {
     /// when nothing is pending.
     fn pending_end(&self) -> Option<u64> {
         (self.pending_len > 0).then(|| self.next_nonce.saturating_add(self.pending_len))
+    }
+
+    /// The pending root of a lane whose executable cursor sits at its canonical anchor.
+    fn anchored_root(&self) -> Option<&Arc<ValidPoolTransaction<T>>> {
+        (self.next_nonce == self.state_nonce && self.pending_len > 0)
+            .then(|| self.transactions.get(&self.next_nonce))
+            .flatten()
     }
 
     const fn cursor(&self) -> LaneCursor {
@@ -462,6 +474,25 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// when the two meet. Cleared with the lane; a flag may outlive the other
     /// store's transactions, so readers verify before relying on it.
     shared_lanes: HashSet<LaneId>,
+    /// Lanes with a pending run whose root is not dormant: the lanes a
+    /// best-transactions snapshot walks. Kept in step with `lanes`.
+    ready_lanes: HashSet<LaneId>,
+    /// Replay ids of the nonce-free transactions that are not dormant.
+    ready_nonce_free: HashSet<B256>,
+    dormancy: Dormancy,
+}
+
+/// Dormancy candidates taken for classification, with the state they must be classified for.
+#[derive(Debug)]
+pub(crate) struct DormancyBatch<T: BasePooledTx> {
+    /// [`TwoDNoncePool`]'s dormancy generation when the batch was taken.
+    pub generation: u64,
+    /// The block the candidates are classified for.
+    pub context: PredicateContext,
+    /// Ready transactions to classify.
+    pub candidates: Vec<Arc<ValidPoolTransaction<T>>>,
+    /// Dormant transactions the canary re-evaluates.
+    pub canary: Vec<Arc<ValidPoolTransaction<T>>>,
 }
 
 impl<T: BasePooledTx> TwoDNoncePool<T> {
@@ -479,7 +510,27 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             lane_candidates: HashMap::default(),
             ahead_of_state: HashMap::default(),
             shared_lanes: HashSet::default(),
+            ready_lanes: HashSet::default(),
+            ready_nonce_free: HashSet::default(),
+            dormancy: Dormancy::new(ValidityDormancyMode::Off),
         }
+    }
+
+    /// Sets whether validity transactions that cannot run yet are kept out of
+    /// best-transactions snapshots. Call before inserting.
+    #[must_use]
+    pub(crate) fn with_dormancy(mut self, mode: ValidityDormancyMode) -> Self {
+        self.dormancy = Dormancy::new(mode);
+        self
+    }
+
+    pub(crate) const fn dormancy_mode(&self) -> ValidityDormancyMode {
+        self.dormancy.mode()
+    }
+
+    /// Number of dormant transactions.
+    pub(crate) fn dormant_len(&self) -> usize {
+        self.dormancy.len()
     }
 
     /// Applies admission and capacity limits. Call before inserting.
@@ -600,8 +651,30 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let Some(lane) = self.lanes.get(&lane_id) else {
             self.ahead_of_state.remove(&lane_id);
             self.shared_lanes.remove(&lane_id);
+            self.ready_lanes.remove(&lane_id);
+            if let Some(root) = self.dormancy.dormant_lane_root(&lane_id) {
+                self.dormancy.remove(root);
+            }
             return;
         };
+        let root = lane.anchored_root().map(|root| *root.hash());
+        if let Some(dormant) = self.dormancy.dormant_lane_root(&lane_id)
+            && root != Some(dormant)
+        {
+            self.dormancy.remove(dormant);
+        }
+        if root.is_some_and(|root| self.dormancy.is_dormant(&root)) {
+            self.ready_lanes.remove(&lane_id);
+        } else {
+            if lane.pending_len > 0 {
+                self.ready_lanes.insert(lane_id);
+            } else {
+                self.ready_lanes.remove(&lane_id);
+            }
+            if let Some(root) = root {
+                self.dormancy.enqueue(root);
+            }
+        }
         if lane.next_nonce > lane.state_nonce {
             self.ahead_of_state.insert(lane_id, lane.state_nonce);
         } else {
@@ -833,8 +906,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 self.hashes.remove(existing.hash());
                 self.usage.remove(existing);
                 self.eviction_order.remove(&self.eviction_key(existing, true));
+                self.dormancy.remove(*existing.hash());
             }
             self.nonce_free.insert(replay_id, Arc::clone(&transaction));
+            self.ready_nonce_free.insert(replay_id);
+            self.dormancy.enqueue(hash);
             self.usage.add(&transaction);
             self.eviction_order.insert(self.eviction_key(&transaction, true));
             self.hashes.insert(hash, Arc::clone(&transaction));
@@ -1126,9 +1202,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// The shared lanes that currently have a pending run, with the nonce
     /// right after that run.
     pub(crate) fn shared_lanes_pending_end(&self) -> impl Iterator<Item = (LaneId, u64)> + '_ {
-        self.shared_lanes.iter().filter_map(|lane_id| {
-            self.lanes.get(lane_id).and_then(NonceLane::pending_end).map(|end| (*lane_id, end))
-        })
+        self.shared_lanes.iter().filter(|lane_id| self.ready_lanes.contains(*lane_id)).filter_map(
+            |lane_id| {
+                self.lanes.get(lane_id).and_then(NonceLane::pending_end).map(|end| (*lane_id, end))
+            },
+        )
     }
 
     /// Removes the exact transactions by hash without advancing lane state.
@@ -1319,12 +1397,138 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         O: TransactionOrdering<Transaction = T>,
     {
         BestTwoDTransactions::new(
-            &self.lanes,
-            &self.nonce_free,
+            self.ready_lanes.iter().filter_map(|id| Some((*id, self.lanes.get(id)?))),
+            self.ready_nonce_free.iter().filter_map(|replay_id| self.nonce_free.get(replay_id)),
             self.protocol_nonce_lanes,
             ordering,
             base_fee,
         )
+    }
+
+    /// Where `hash` would sit as a dormant transaction: a nonce-free
+    /// transaction or the root of a lane anchored at canonical state. `None`
+    /// for anything else, including a transaction that is dormant already.
+    fn dormancy_slot(&self, hash: &TxHash) -> Option<DormantSlot> {
+        if self.dormancy.is_dormant(hash) {
+            return None;
+        }
+        let transaction = self.hashes.get(hash)?;
+        if let Some(replay_id) = transaction.transaction.eip8130_replay_id() {
+            return Some(DormantSlot::NonceFree(replay_id));
+        }
+        let lane_id = (transaction.sender(), self.lane_key(&transaction.transaction)?);
+        let root = self.lanes.get(&lane_id)?.anchored_root()?;
+        (root.hash() == hash).then_some(DormantSlot::Lane(lane_id))
+    }
+
+    /// Takes the queued transactions that are still dormancy candidates, and
+    /// the canary's next dormant ones, to classify without holding the pool
+    /// lock. `None` while dormancy is off or the canonical head is unknown;
+    /// the queue then waits.
+    pub(crate) fn take_dormancy_batch(&mut self) -> Option<DormancyBatch<T>> {
+        if !self.dormancy.is_enforced() {
+            return None;
+        }
+        let context = self.dormancy.next_block_context()?;
+        let candidates = self
+            .dormancy
+            .take_queue()
+            .into_iter()
+            .filter(|hash| self.dormancy_slot(hash).is_some())
+            .filter_map(|hash| self.hashes.get(&hash).cloned())
+            .collect();
+        let canary = self
+            .dormancy
+            .take_canary()
+            .into_iter()
+            .filter_map(|hash| self.hashes.get(&hash).cloned())
+            .collect();
+        Some(DormancyBatch { generation: self.dormancy.generation(), context, candidates, canary })
+    }
+
+    /// Installs the classifications of a batch taken at `generation`. When a
+    /// wake has happened since, the candidates stay ready and are queued again.
+    /// Canary transactions found runnable are woken; returns how many.
+    pub(crate) fn install_dormancy(
+        &mut self,
+        generation: u64,
+        candidates: Vec<(TxHash, DormancyClassification)>,
+        canary: Vec<(TxHash, DormancyClassification)>,
+    ) -> usize {
+        if generation != self.dormancy.generation() {
+            for (hash, _) in candidates {
+                self.dormancy.enqueue(hash);
+            }
+            return 0;
+        }
+        for (hash, classification) in candidates {
+            if let DormancyClassification::Dormant { predicate, release_block } = classification {
+                self.park(hash, predicate, release_block);
+            }
+        }
+        canary
+            .into_iter()
+            .filter(|(hash, classification)| {
+                *classification == DormancyClassification::Matched && self.wake(*hash)
+            })
+            .count()
+    }
+
+    /// Records canonical block `head`, whose changes `accounts` lists, and
+    /// wakes the dormant transactions it may satisfy. Returns how many woke.
+    pub(crate) fn wake_for_canonical(
+        &mut self,
+        head: u64,
+        accounts: &[AccountTransition],
+    ) -> usize {
+        if !self.dormancy.is_enforced() {
+            return 0;
+        }
+        let woken = self.dormancy.wakes_for_canonical(head, accounts);
+        woken.into_iter().filter(|hash| self.wake(*hash)).count()
+    }
+
+    /// Wakes the dormant transactions that state a builder wrote for `block`
+    /// may satisfy, and fences the written locations until canonical block
+    /// `block` is applied. Returns how many woke.
+    pub(crate) fn wake_for_builder(&mut self, block: u64, accounts: &[AccountTransition]) -> usize {
+        if !self.dormancy.is_enforced() {
+            return 0;
+        }
+        let woken = self.dormancy.wakes_for_builder(block, accounts);
+        woken.into_iter().filter(|hash| self.wake(*hash)).count()
+    }
+
+    /// Wakes every dormant transaction. Returns how many woke.
+    pub(crate) fn wake_all_dormant(&mut self) -> usize {
+        let woken = self.dormancy.wake_all();
+        woken.into_iter().filter(|hash| self.wake(*hash)).count()
+    }
+
+    fn park(&mut self, hash: TxHash, predicate: ValidityPredicate, release_block: Option<u64>) {
+        let Some(slot) = self.dormancy_slot(&hash) else { return };
+        if self.dormancy.is_fenced(&predicate) {
+            self.dormancy.enqueue(hash);
+            return;
+        }
+        self.dormancy.park(hash, slot, predicate, release_block);
+        match slot {
+            DormantSlot::Lane(lane_id) => self.ready_lanes.remove(&lane_id),
+            DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.remove(&replay_id),
+        };
+    }
+
+    /// Makes a dormant transaction ready and queues it for classification.
+    fn wake(&mut self, hash: TxHash) -> bool {
+        let Some(slot) = self.dormancy.remove(hash) else { return false };
+        match slot {
+            DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
+            DormantSlot::NonceFree(replay_id) => {
+                self.ready_nonce_free.insert(replay_id);
+                self.dormancy.enqueue(hash);
+            }
+        }
+        true
     }
 
     fn remove_hash(&mut self, hash: TxHash) -> Option<Arc<ValidPoolTransaction<T>>> {
@@ -1332,6 +1536,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             && let Some(replay_id) = transaction.transaction.eip8130_replay_id()
         {
             let transaction = self.nonce_free.remove(&replay_id)?;
+            self.ready_nonce_free.remove(&replay_id);
+            self.dormancy.remove(hash);
             self.hashes.remove(&hash);
             self.usage.remove(&transaction);
             self.eviction_order.remove(&self.eviction_key(&transaction, true));
@@ -1433,20 +1639,25 @@ impl<T: BasePooledTx, O> BestTwoDTransactions<T, O>
 where
     O: TransactionOrdering<Transaction = T>,
 {
-    fn new(
-        lanes: &HashMap<LaneId, NonceLane<T>>,
-        nonce_free: &B256Map<Arc<ValidPoolTransaction<T>>>,
+    fn new<'a>(
+        lanes: impl Iterator<Item = (LaneId, &'a NonceLane<T>)>,
+        nonce_free: impl Iterator<Item = &'a Arc<ValidPoolTransaction<T>>>,
         protocol_nonce_lanes: bool,
         ordering: O,
         base_fee: u64,
-    ) -> Self {
-        let mut snapshot = Vec::with_capacity(lanes.len() + nonce_free.len());
-        snapshot.extend(lanes.iter().filter_map(|(id, lane)| {
+    ) -> Self
+    where
+        T: 'a,
+    {
+        let capacity = |items: (usize, Option<usize>)| items.1.unwrap_or(items.0);
+        let mut snapshot =
+            Vec::with_capacity(capacity(lanes.size_hint()) + capacity(nonce_free.size_hint()));
+        snapshot.extend(lanes.filter_map(|(id, lane)| {
             let mut pending = lane.consecutive_pending_transactions();
             let head = Arc::clone(pending.next()?);
             let mut tail = Vec::with_capacity(lane.consecutive_pending_len() - 1);
             tail.extend(pending.cloned());
-            Some(LaneIterator::new(*id, head, tail))
+            Some(LaneIterator::new(id, head, tail))
         }));
         let lane_indexes = snapshot
             .iter()
@@ -1454,7 +1665,7 @@ where
             .filter(|(_, lane)| !lane.tail.is_empty())
             .map(|(index, lane)| (lane.id, index))
             .collect();
-        snapshot.extend(nonce_free.values().map(|transaction| {
+        snapshot.extend(nonce_free.map(|transaction| {
             let id = (transaction.sender(), Eip8130Constants::NONCE_KEY_MAX);
             LaneIterator::new(id, Arc::clone(transaction), Vec::new())
         }));
@@ -1716,7 +1927,7 @@ mod tests {
             Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(1), 0, 1_000)));
 
         let setup_started = Instant::now();
-        let lanes = (1..=lane_count)
+        let lanes: HashMap<LaneId, NonceLane<BasePooledTransaction>> = (1..=lane_count)
             .map(|nonce_key| {
                 (
                     (signer.address(), U256::from(nonce_key)),
@@ -1731,8 +1942,8 @@ mod tests {
 
         let snapshot_started = Instant::now();
         let best = BestTwoDTransactions::new(
-            &lanes,
-            &B256Map::default(),
+            lanes.iter().map(|(id, lane)| (*id, lane)),
+            std::iter::empty::<&Arc<ValidPoolTransaction<BasePooledTransaction>>>(),
             false,
             BaseOrdering::coinbase_tip(),
             0,
@@ -2219,8 +2430,8 @@ mod tests {
         .collect();
 
         let mut best = BestTwoDTransactions::new(
-            &lanes,
-            &B256Map::default(),
+            lanes.iter().map(|(id, lane)| (*id, lane)),
+            std::iter::empty::<&Arc<ValidPoolTransaction<BasePooledTransaction>>>(),
             false,
             BaseOrdering::coinbase_tip(),
             0,

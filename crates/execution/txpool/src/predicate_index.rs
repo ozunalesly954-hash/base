@@ -7,7 +7,11 @@ use alloy_primitives::{
     Address, TxHash, U256,
     map::{B256Map, B256Set, HashMap, U256Map},
 };
-use revm::{Database, database::TransitionState, state::EvmState};
+use revm::{
+    Database,
+    database::{BundleState, TransitionState},
+    state::EvmState,
+};
 
 use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
 
@@ -290,6 +294,25 @@ impl<T> ParkedPredicateIndex<T> {
         effects
     }
 
+    /// Returns parked transactions and index-bucket wakeups triggered by `accounts`.
+    pub fn affected_by_accounts(&self, accounts: &[AccountTransition]) -> StateChangeEffects {
+        let mut effects = StateChangeEffects::default();
+        for account in accounts {
+            self.wake_account(
+                &mut effects,
+                account.address,
+                account.change,
+                account.changed_slots.iter().copied(),
+            );
+        }
+        effects
+    }
+
+    /// Returns the hashes of every indexed transaction.
+    pub fn hashes(&self) -> impl Iterator<Item = TxHash> + '_ {
+        self.transactions.keys().copied()
+    }
+
     /// Returns the number of indexed transactions.
     pub fn len(&self) -> usize {
         self.transactions.len()
@@ -409,14 +432,120 @@ impl<T> ParkedPredicateIndex<T> {
 }
 
 /// Account fields that validity predicates read, before and after a state change.
-#[derive(Debug, Clone, Copy)]
-struct AccountChange {
-    old_nonce: u64,
-    new_nonce: u64,
-    old_balance: U256,
-    new_balance: U256,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountChange {
+    /// Protocol nonce before the change.
+    pub old_nonce: u64,
+    /// Protocol nonce after the change; zero once the account is destroyed.
+    pub new_nonce: u64,
+    /// Balance before the change.
+    pub old_balance: U256,
+    /// Balance after the change.
+    pub new_balance: U256,
     /// Whether every storage slot of the account may have changed.
-    storage_destroyed: bool,
+    pub storage_destroyed: bool,
+}
+
+/// One account's change to the state validity predicates read, as an owned value that can be
+/// handed across the pool boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountTransition {
+    /// Changed account.
+    pub address: Address,
+    /// Nonce, balance and storage-destruction change.
+    pub change: AccountChange,
+    /// Changed storage slots as `(slot, old value, new value)`.
+    pub changed_slots: Vec<(U256, U256, U256)>,
+}
+
+impl AccountTransition {
+    /// The validity-predicate locations this transition wrote, or `None` when it destroyed the
+    /// account's storage and so may have written any of its slots.
+    pub fn written_locations(&self) -> Option<impl Iterator<Item = ValidityPredicateKey> + '_> {
+        if self.change.storage_destroyed {
+            return None;
+        }
+        let nonce = (self.change.old_nonce != self.change.new_nonce)
+            .then_some(ValidityPredicateKey::Nonce(self.address));
+        let balance = (self.change.old_balance != self.change.new_balance)
+            .then_some(ValidityPredicateKey::Balance(self.address));
+        let slots = self
+            .changed_slots
+            .iter()
+            .map(|(slot, ..)| ValidityPredicateKey::Storage(self.address, *slot));
+        Some(nonce.into_iter().chain(balance).chain(slots))
+    }
+}
+
+/// State a block builder wrote, in the form the builder holds it.
+#[derive(Debug, Clone, Copy)]
+pub enum BuiltState<'a> {
+    /// Net changes relative to the parent state, such as pre-execution system calls and
+    /// deposits applied before transaction selection.
+    Transitions(&'a TransitionState),
+    /// A whole block's changes relative to its parent state.
+    Bundle(&'a BundleState),
+}
+
+impl BuiltState<'_> {
+    /// The accounts whose nonce, balance or storage changed.
+    pub fn accounts(self) -> Vec<AccountTransition> {
+        match self {
+            Self::Transitions(transitions) => transitions
+                .transitions
+                .iter()
+                .map(|(address, transition)| {
+                    let old = transition.previous_info.as_ref();
+                    let new = transition.info.as_ref();
+                    AccountTransition {
+                        address: *address,
+                        change: AccountChange {
+                            old_nonce: old.map_or(0, |info| info.nonce),
+                            new_nonce: new.map_or(0, |info| info.nonce),
+                            old_balance: old.map_or(U256::ZERO, |info| info.balance),
+                            new_balance: new.map_or(U256::ZERO, |info| info.balance),
+                            storage_destroyed: transition.storage_was_destroyed
+                                || transition.status.was_destroyed(),
+                        },
+                        changed_slots: transition
+                            .storage
+                            .iter()
+                            .filter(|(_, slot)| slot.is_changed())
+                            .map(|(key, slot)| {
+                                (*key, slot.previous_or_original_value, slot.present_value)
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+            Self::Bundle(bundle) => bundle
+                .state
+                .iter()
+                .map(|(address, account)| {
+                    let old = account.original_info.as_ref();
+                    let new = account.info.as_ref();
+                    AccountTransition {
+                        address: *address,
+                        change: AccountChange {
+                            old_nonce: old.map_or(0, |info| info.nonce),
+                            new_nonce: new.map_or(0, |info| info.nonce),
+                            old_balance: old.map_or(U256::ZERO, |info| info.balance),
+                            new_balance: new.map_or(U256::ZERO, |info| info.balance),
+                            storage_destroyed: account.status.was_destroyed(),
+                        },
+                        changed_slots: account
+                            .storage
+                            .iter()
+                            .filter(|(_, slot)| slot.is_changed())
+                            .map(|(key, slot)| {
+                                (*key, slot.previous_or_original_value, slot.present_value)
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 impl ValidityPredicateKey {

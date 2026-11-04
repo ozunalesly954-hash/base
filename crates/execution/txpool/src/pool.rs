@@ -19,6 +19,9 @@ use parking_lot::{Mutex, RwLock};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
+use reth_provider::StateProviderFactory;
+use reth_revm::database::StateProviderDatabase;
+use reth_storage_api::StateProvider as _;
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlobStore, BlobStoreError, BlockInfo, FullTransactionEvent,
@@ -30,6 +33,7 @@ use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
     pool::{AddedTransactionState, QueuedReason, TransactionEvent},
 };
+use revm::{Database, database::BundleState};
 use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
@@ -37,10 +41,11 @@ use tokio::{
 use tracing::debug;
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, FlashblockExpiry,
-    GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard,
-    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
-    PredicateContext, StateDiffInvalidation, ValidityPoolLimits, ValidityPoolMetrics,
+    Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, BuiltState,
+    DormancyClassification, FlashblockExpiry, GuardLimits, GuardMetrics, InvalidationCause,
+    InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
+    ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
+    StateDiffInvalidation, ValidityDormancyMode, ValidityPoolLimits, ValidityPoolMetrics,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -281,7 +286,21 @@ where
     /// Configures the validity pool's capacity. Call before sharing the pool.
     #[must_use]
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
-        *self.validity.pool.write() = Self::validity_pool(self.protocol_pool.config(), limits);
+        let mut validity = self.validity.pool.write();
+        let mode = validity.dormancy_mode();
+        *validity = Self::validity_pool(self.protocol_pool.config(), limits).with_dormancy(mode);
+        drop(validity);
+        self
+    }
+
+    /// Configures whether the validity pool keeps dormant transactions out of
+    /// builds. Call before sharing the pool.
+    #[must_use]
+    pub fn with_validity_dormancy(self, mode: ValidityDormancyMode) -> Self {
+        let mut validity = self.validity.pool.write();
+        let pool = std::mem::replace(&mut *validity, TwoDNoncePool::new(Default::default()));
+        *validity = pool.with_dormancy(mode);
+        drop(validity);
         self
     }
 
@@ -456,6 +475,49 @@ where
         let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
         GuardMetrics::record_bulk_invalidations(removed.len(), cause);
         removed
+    }
+
+    /// Wakes the dormant validity transactions that canonical block `head`,
+    /// whose changes `bundle` holds, may satisfy.
+    fn wake_dormant_for_canonical(&self, head: u64, bundle: &BundleState) {
+        if self.validity.pool.read().dormancy_mode() == ValidityDormancyMode::Off {
+            return;
+        }
+        let accounts = BuiltState::Bundle(bundle).accounts();
+        let woken = self.validity.pool.write().wake_for_canonical(head, &accounts);
+        ValidityPoolMetrics::dormant_wakes().record(woken as f64);
+    }
+
+    /// Classifies queued dormancy candidates, and re-evaluates the canary's
+    /// share of dormant transactions, against `db` without holding the pool
+    /// lock, then installs the results unless a wake happened meanwhile.
+    fn classify_dormancy<DB: Database>(&self, db: &mut DB) {
+        let Some(batch) = self.validity.pool.write().take_dormancy_batch() else { return };
+        let mut classify = |transactions: Vec<Arc<ValidPoolTransaction<T>>>| {
+            transactions
+                .iter()
+                .map(|transaction| {
+                    let conditions = transaction.transaction.validity_conditions();
+                    (
+                        *transaction.hash(),
+                        DormancyClassification::of(conditions, db, &batch.context),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let candidates = classify(batch.candidates);
+        let canary = classify(batch.canary);
+        let mut validity = self.validity.pool.write();
+        let false_dormant = validity.install_dormancy(batch.generation, candidates, canary);
+        ValidityPoolMetrics::record_dormancy(validity.dormant_len(), false_dormant);
+    }
+
+    /// Wakes every dormant validity transaction, for a feed position the pool
+    /// cannot reconcile.
+    pub fn wake_all_dormant_transactions(&self) {
+        let mut validity = self.validity.pool.write();
+        validity.wake_all_dormant();
+        ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
     }
 
     /// Resolves the watchers of each nonce advance. A watcher survives only when
@@ -1717,7 +1779,7 @@ where
 
 impl<Client, S, Evm, T, O> StateDiffInvalidation for BaseTransactionPool<Client, S, Evm, T, O>
 where
-    Client: 'static,
+    Client: StateProviderFactory + 'static,
     Evm: 'static,
     BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
     T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
@@ -1730,6 +1792,24 @@ where
 
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize {
         self.invalidate_all_tracked_transactions(cause).len()
+    }
+
+    fn advance_dormancy(&self, block_number: u64, bundle: &BundleState) {
+        // Runs outside the admission lock: admission inserts ready, and the
+        // classification only installs if no wake happened while it read state.
+        self.wake_dormant_for_canonical(block_number, bundle);
+        match self.validator().validator().client().latest() {
+            Ok(state) => self.classify_dormancy(&mut StateProviderDatabase::new(
+                (&state).into_evm_state_provider(),
+            )),
+            Err(error) => {
+                debug!(error = %error, "latest state unavailable; dormancy classification skipped");
+            }
+        }
+    }
+
+    fn wake_all_dormant(&self) {
+        self.wake_all_dormant_transactions();
     }
 }
 
@@ -2482,6 +2562,16 @@ where
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee).with_hold(hold),
         )
+    }
+
+    fn report_built_state(&self, block_number: u64, state: BuiltState<'_>) {
+        if self.validity.pool.read().dormancy_mode() == ValidityDormancyMode::Off {
+            return;
+        }
+        let accounts = state.accounts();
+        let mut validity = self.validity.pool.write();
+        validity.wake_for_builder(block_number, &accounts);
+        ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
     }
 }
 
@@ -7125,5 +7215,344 @@ mod tests {
         delegate(&client, &signer);
         let error = add_err(&pool, validity_1559(&signer, 1, 1_000)).await;
         assert!(is_delegated_validity_rejection(&error), "{error:?}");
+    }
+
+    mod dormancy {
+        use std::convert::Infallible;
+
+        use metrics_util::{
+            MetricKind,
+            debugging::{DebugValue, DebuggingRecorder},
+        };
+        use revm::{
+            database::{AccountStatus, BundleAccount, InMemoryDB, states::StorageSlot},
+            primitives::HashMap as RevmHashMap,
+            state::{AccountInfo, Bytecode},
+        };
+        use rstest::rstest;
+
+        use super::*;
+
+        const CONTRACT: Address = Address::repeat_byte(0xc0);
+        const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+
+        /// Blocked until `CONTRACT`'s `SLOT` holds one.
+        fn slot_is_one() -> ValidityPredicate {
+            ValidityPredicate::Storage {
+                address: CONTRACT,
+                slot: SLOT,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::from(1),
+            }
+        }
+
+        fn with_predicates(
+            transaction: BasePooledTransaction,
+            extra: impl IntoIterator<Item = ValidityPredicate>,
+        ) -> BasePooledTransaction {
+            transaction
+                .with_validity_predicates(resting_predicates().into_iter().chain(extra).collect())
+        }
+
+        fn dormancy_pool(
+            mode: ValidityDormancyMode,
+        ) -> (IntegrationPool, MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>) {
+            let (pool, client) = build_integration_pool();
+            set_slot(&client, 0);
+            (pool.with_validity_dormancy(mode), client)
+        }
+
+        fn set_slot(client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>, value: u64) {
+            client.add_account(
+                CONTRACT,
+                ExtendedAccount::new(0, U256::ZERO)
+                    .extend_storage([(B256::from(SLOT), U256::from(value))]),
+            );
+        }
+
+        /// A canonical block that moved `SLOT` from `old` to `new`.
+        fn slot_change(old: u64, new: u64) -> BundleState {
+            let mut account = BundleAccount {
+                info: Some(AccountInfo::default()),
+                original_info: Some(AccountInfo::default()),
+                storage: Default::default(),
+                status: AccountStatus::Changed,
+            };
+            account.storage.insert(
+                SLOT,
+                StorageSlot {
+                    previous_or_original_value: U256::from(old),
+                    present_value: U256::from(new),
+                },
+            );
+            BundleState {
+                state: RevmHashMap::from_iter([(CONTRACT, account)]),
+                ..Default::default()
+            }
+        }
+
+        fn empty_block() -> BundleState {
+            BundleState::default()
+        }
+
+        fn in_best(pool: &IntegrationPool, hash: TxHash) -> bool {
+            best_hashes(pool).contains(&hash)
+        }
+
+        #[rstest]
+        #[case::off_offers_unsatisfied_transactions(ValidityDormancyMode::Off, true)]
+        #[case::enforce_keeps_them_out(ValidityDormancyMode::Enforce, false)]
+        #[tokio::test]
+        async fn unsatisfied_lane_root_and_bridged_successor_follow_the_mode(
+            #[case] mode: ValidityDormancyMode,
+            #[case] offered: bool,
+        ) {
+            let (pool, client) = dormancy_pool(mode);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            let bridged = add(&pool, signed_1559(&signer, 1)).await;
+            assert!(in_best(&pool, root) && in_best(&pool, bridged), "admission inserts ready");
+
+            pool.advance_dormancy(1, &empty_block());
+
+            assert_eq!(in_best(&pool, root), offered);
+            assert_eq!(in_best(&pool, bridged), offered);
+            assert!(pool.get(&root).is_some(), "dormant transactions stay pooled");
+        }
+
+        #[tokio::test]
+        async fn canonical_change_satisfying_the_blocker_wakes_the_lane() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            let bridged = add(&pool, signed_1559(&signer, 1)).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            set_slot(&client, 1);
+            pool.advance_dormancy(2, &slot_change(0, 1));
+
+            assert!(in_best(&pool, root) && in_best(&pool, bridged));
+        }
+
+        #[tokio::test]
+        async fn woken_transaction_failing_another_predicate_stays_dormant() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let payer = Address::repeat_byte(0xb0);
+            client.add_account(payer, ExtendedAccount::new(0, U256::from(10)));
+            let funded = ValidityPredicate::Balance {
+                address: payer,
+                op: ValidityOperator::GreaterThanOrEqual,
+                value: U256::from(10),
+            };
+            let root =
+                add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one(), funded])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            set_slot(&client, 1);
+            client.add_account(payer, ExtendedAccount::new(0, U256::ZERO));
+            pool.advance_dormancy(2, &slot_change(0, 1));
+
+            assert!(!in_best(&pool, root), "re-evaluation parks it on the balance predicate");
+        }
+
+        #[tokio::test]
+        async fn block_number_blocker_is_released_when_the_next_block_reaches_it() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let from_block_five = ValidityPredicate::BlockNumber {
+                op: ValidityOperator::GreaterThanOrEqual,
+                value: U256::from(5),
+            };
+            let root =
+                add(&pool, with_predicates(signed_1559(&signer, 0), [from_block_five])).await;
+
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+            pool.advance_dormancy(3, &empty_block());
+            assert!(!in_best(&pool, root), "block 4 is still before the bound");
+            pool.advance_dormancy(4, &empty_block());
+            assert!(in_best(&pool, root), "block 5 satisfies the bound");
+        }
+
+        /// Only an anchored lane root can be dormant: a member behind a ready
+        /// root, or a root continuing a standard pending run, stays offered.
+        #[rstest]
+        #[case::anchored_root(0, None, false)]
+        #[case::member_behind_a_ready_root(1, Some(PoolStore::Validity), true)]
+        #[case::root_ahead_of_canonical_state(1, Some(PoolStore::Protocol), true)]
+        #[tokio::test]
+        async fn only_anchored_lane_roots_become_dormant(
+            #[case] blocked_nonce: u64,
+            #[case] predecessor: Option<PoolStore>,
+            #[case] offered: bool,
+        ) {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            match predecessor {
+                Some(PoolStore::Validity) => {
+                    add(&pool, validity_1559(&signer, 0, 1_000)).await;
+                }
+                Some(PoolStore::Protocol) => {
+                    add(&pool, signed_1559(&signer, 0)).await;
+                }
+                _ => {}
+            }
+            let blocked =
+                add(&pool, with_predicates(signed_1559(&signer, blocked_nonce), [slot_is_one()]))
+                    .await;
+
+            pool.advance_dormancy(1, &empty_block());
+
+            assert_eq!(in_best(&pool, blocked), offered);
+        }
+
+        #[tokio::test]
+        async fn nonce_free_transactions_become_dormant_and_wake() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let nonce_free = add(
+                &pool,
+                with_predicates(
+                    signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000),
+                    [slot_is_one()],
+                ),
+            )
+            .await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, nonce_free));
+
+            set_slot(&client, 1);
+            pool.advance_dormancy(2, &slot_change(0, 1));
+
+            assert!(in_best(&pool, nonce_free));
+        }
+
+        #[tokio::test]
+        async fn builder_report_wakes_and_fences_parking_until_canonical_coverage() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            let built = slot_change(0, 1);
+            pool.report_built_state(2, BuiltState::Bundle(&built));
+            assert!(in_best(&pool, root), "the builder's block 2 satisfies it");
+
+            // Latest state still predates block 2, so classification fails the
+            // predicate, but block 2 wrote its blocker.
+            pool.advance_dormancy(1, &empty_block());
+            assert!(in_best(&pool, root), "fenced until canonical block 2");
+
+            // Canonical block 2 did not carry the builder's write after all.
+            pool.advance_dormancy(2, &empty_block());
+            assert!(!in_best(&pool, root));
+        }
+
+        #[tokio::test]
+        async fn wake_all_returns_every_dormant_transaction() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let first = funded_signer(&client);
+            let second = funded_signer(&client);
+            let roots = [
+                add(&pool, with_predicates(signed_1559(&first, 0), [slot_is_one()])).await,
+                add(&pool, with_predicates(signed_1559(&second, 0), [slot_is_one()])).await,
+            ];
+            pool.advance_dormancy(1, &empty_block());
+            assert!(roots.iter().all(|root| !in_best(&pool, *root)));
+
+            pool.wake_all_dormant();
+
+            assert!(roots.iter().all(|root| in_best(&pool, *root)));
+        }
+
+        /// Reads `CONTRACT` storage at zero and, on the first read, lets a
+        /// builder report land mid-classification.
+        struct RacingDatabase<'a> {
+            pool: &'a IntegrationPool,
+            inner: InMemoryDB,
+            raced: bool,
+        }
+
+        impl revm::Database for RacingDatabase<'_> {
+            type Error = Infallible;
+
+            fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                self.inner.basic(address)
+            }
+
+            fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+                self.inner.code_by_hash(code_hash)
+            }
+
+            fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+                if !self.raced {
+                    self.raced = true;
+                    self.pool.report_built_state(2, BuiltState::Bundle(&empty_block()));
+                }
+                self.inner.storage(address, index)
+            }
+
+            fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+                self.inner.block_hash(number)
+            }
+        }
+
+        #[tokio::test]
+        async fn classification_overtaken_by_a_wake_leaves_the_transaction_ready() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            pool.advance_dormancy(1, &empty_block());
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+
+            pool.classify_dormancy(&mut RacingDatabase {
+                pool: &pool,
+                inner: InMemoryDB::default(),
+                raced: false,
+            });
+            assert!(in_best(&pool, root), "a stale classification is discarded");
+
+            pool.classify_dormancy(&mut InMemoryDB::default());
+            assert!(!in_best(&pool, root), "the transaction was queued again");
+        }
+
+        fn false_dormancy(recorder: &DebuggingRecorder) -> u64 {
+            recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| match value {
+                    DebugValue::Counter(count)
+                        if key.kind() == MetricKind::Counter
+                            && key.key().name() == "txpool.validity.false_dormancy" =>
+                    {
+                        Some(count)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        }
+
+        #[tokio::test]
+        async fn canary_wakes_and_counts_a_falsely_dormant_transaction() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            // The write that satisfies it never reaches the feed.
+            set_slot(&client, 1);
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || pool.advance_dormancy(2, &empty_block()));
+
+            assert!(in_best(&pool, root));
+            assert_eq!(false_dormancy(&recorder), 1);
+        }
     }
 }

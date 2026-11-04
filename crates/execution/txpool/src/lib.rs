@@ -51,8 +51,13 @@ pub use validity::{
 
 mod predicate_index;
 pub use predicate_index::{
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkedPredicateIndex, StateChangeEffects,
-    ValidityPredicateEvaluation, ValidityPredicateKey,
+    AccountChange, AccountTransition, BuiltState, DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
+    ParkedPredicateIndex, StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
+};
+
+mod dormancy;
+pub use dormancy::{
+    DORMANCY_CANARY_BUDGET, DORMANCY_FENCE_CAPACITY, DormancyClassification, ValidityDormancyMode,
 };
 
 mod block_expiry;

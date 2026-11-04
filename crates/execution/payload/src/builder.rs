@@ -18,7 +18,7 @@ use base_common_consensus::{BaseTransaction, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_execution_eip8130::IntrinsicGas;
 use base_execution_txpool::{
-    BasePooledTx, GuardMetrics, ParkableTransactionPool, PredicateContext,
+    BasePooledTx, BuiltState, GuardMetrics, ParkableTransactionPool, PredicateContext,
     estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
@@ -207,6 +207,7 @@ where
         + Send
         + Sync
         + 'a,
+        report_state: impl Fn(u64, BuiltState<'_>) + 'a,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
         Txs: ParkablePayloadTransactions<
@@ -238,7 +239,8 @@ where
             .with_permanent_eviction(move |hashes| {
                 let _ = pool.remove_transactions(hashes);
             })
-            .with_resting_predicates(self.resting_predicates.clone());
+            .with_resting_predicates(self.resting_predicates.clone())
+            .with_state_reports(report_state);
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -315,14 +317,18 @@ where
         &self,
         args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
-        self.build_payload(args, |attrs, resting| {
-            ParkableBestPayloadTransactions::new(
-                self.pool.best_transactions_with_attributes_and_parking(
-                    attrs,
-                    resting.map(SharedRestingPredicates::iterator_hold),
-                ),
-            )
-        })
+        self.build_payload(
+            args,
+            |attrs, resting| {
+                ParkableBestPayloadTransactions::new(
+                    self.pool.best_transactions_with_attributes_and_parking(
+                        attrs,
+                        resting.map(SharedRestingPredicates::iterator_hold),
+                    ),
+                )
+            },
+            |block_number, state| self.pool.report_built_state(block_number, state),
+        )
     }
 
     fn on_missing_payload(
@@ -348,9 +354,13 @@ where
             cancel: Default::default(),
             best_payload: None,
         };
-        self.build_payload(args, |_, _| {
-            NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
-        })?
+        self.build_payload(
+            args,
+            |_, _| {
+                NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
+            },
+            |_, _| {},
+        )?
         .into_payload()
         .ok_or_else(|| PayloadBuilderError::MissingPayload)
     }
@@ -394,6 +404,10 @@ pub struct Builder<'a, Txs> {
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Carries resting validity transactions between builds when the carried mode is enabled.
     resting_predicates: Option<RestingPredicateStore>,
+    /// Reports state the build wrote to the pool, waking dormant validity transactions it may
+    /// satisfy.
+    #[debug(skip)]
+    report_state: Box<dyn Fn(u64, BuiltState<'_>) + 'a>,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -408,7 +422,15 @@ impl<'a, Txs> Builder<'a, Txs> {
             best: Box::new(best),
             evict_permanently_rejected: Box::new(|_| {}),
             resting_predicates: None,
+            report_state: Box::new(|_, _| {}),
         }
+    }
+
+    /// Sets the callback that reports state the build wrote, before selection and once sealed,
+    /// so the pool can wake dormant validity transactions.
+    pub fn with_state_reports(mut self, report: impl Fn(u64, BuiltState<'_>) + 'a) -> Self {
+        self.report_state = Box::new(report);
+        self
     }
 
     /// Sets the callback used to permanently remove mempool transactions that exceeded a
@@ -447,7 +469,7 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates } = self;
+        let Self { best, evict_permanently_rejected, resting_predicates, report_state } = self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -504,6 +526,12 @@ impl<Txs> Builder<'_, Txs> {
                     SharedRestingPredicates::new(resting)
                         .with_interrupt(job_interrupt(&cancel_watch))
                 });
+            if let Some(transitions) = builder.evm_mut().db_mut().transition_state.as_ref() {
+                report_state(
+                    ctx.parent().number().saturating_add(1),
+                    BuiltState::Transitions(transitions),
+                );
+            }
             // Only an enforcing build hands the pool iterator a hold; a shadow build evaluates
             // resting members to count mismatches.
             let hold = resting
@@ -589,6 +617,9 @@ impl<Txs> Builder<'_, Txs> {
 
         let execution_outcome =
             BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+        if !ctx.attributes().no_tx_pool() {
+            report_state(block_num, BuiltState::Bundle(&execution_outcome.state));
+        }
 
         // create the executed block data
         let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {

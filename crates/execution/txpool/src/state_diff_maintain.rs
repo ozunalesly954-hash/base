@@ -4,6 +4,7 @@
 //! drops committed storage diffs. This task feeds complete canonical account
 //! deltas into the EIP-8130 invalidation index.
 
+use alloy_consensus::BlockHeader;
 use alloy_primitives::{B256, U256};
 use base_common_precompiles::NonceManagerStorage;
 use futures::StreamExt;
@@ -49,6 +50,14 @@ pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
 
     /// Invalidates every guarded transaction, attributing the flush to `cause`.
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
+
+    /// Advances dormant validity transactions to canonical block `block_number`, whose changes
+    /// `bundle` holds: wakes those it may satisfy and classifies queued ones against the latest
+    /// state. Called for every committed block, including empty ones.
+    fn advance_dormancy(&self, block_number: u64, bundle: &BundleState);
+
+    /// Wakes every dormant validity transaction.
+    fn wake_all_dormant(&self);
 }
 
 /// Feeds each canonical block's account and storage diff into the pool.
@@ -64,6 +73,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             Some(Ok(notification)) => notification,
             Some(Err(BroadcastStreamRecvError::Lagged(missed))) => {
                 let removed = pool.invalidate_all_tracked(InvalidationCause::FeedGap);
+                pool.wake_all_dormant();
                 warn!(
                     missed = missed,
                     removed = removed,
@@ -79,6 +89,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             // back the reverted segment. Correct targeted handling would need
             // both key sets, so conservatively flush this exceptional path.
             let removed = pool.invalidate_all_tracked(InvalidationCause::Reorg);
+            pool.wake_all_dormant();
             warn!(
                 removed = removed,
                 "canonical chain reorged; invalidated all guarded transactions"
@@ -87,18 +98,19 @@ pub async fn maintain_state_diff_invalidation<P, N>(
         }
 
         let committed = notification.committed();
-        let diffs = AccountStateDiff::collect(&committed.execution_outcome().bundle);
-        if diffs.is_empty() {
-            continue;
+        let bundle = &committed.execution_outcome().bundle;
+        let diffs = AccountStateDiff::collect(bundle);
+        if !diffs.is_empty() {
+            let removed = pool.invalidate_from_state_diff(&diffs);
+            if removed > 0 {
+                debug!(
+                    removed = removed,
+                    accounts = diffs.len(),
+                    "invalidated EIP-8130 transactions from canonical state diff"
+                );
+            }
         }
-        let removed = pool.invalidate_from_state_diff(&diffs);
-        if removed > 0 {
-            debug!(
-                removed = removed,
-                accounts = diffs.len(),
-                "invalidated EIP-8130 transactions from canonical state diff"
-            );
-        }
+        pool.advance_dormancy(committed.tip().number(), bundle);
     }
 }
 
