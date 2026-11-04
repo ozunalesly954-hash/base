@@ -11,6 +11,9 @@
 //! - `drain_shared`: the snapshot plus yielding every shared validity head and the standard
 //!   transactions it releases, so the merge accumulates many released lanes at once.
 //!
+//! `dormant` is the `isolated` pool with dormancy enforced and every validity transaction
+//! blocked on an unset storage slot, so the snapshot walks only the standard transactions.
+//!
 //! The `isolated` pool has no sender with transactions in two stores. `shared` adds 1 000
 //! senders whose standard transaction is queued right behind their validity transaction, which
 //! is the case the merge has to bridge; there the standard successor outbids everything else, so
@@ -26,9 +29,15 @@ mod support;
 
 use std::hint::black_box;
 
-use base_execution_txpool::BasePooledTransaction;
+use alloy_primitives::{Address, U256};
+use alloy_signer_local::PrivateKeySigner;
+use base_execution_txpool::{
+    BasePooledTransaction, StateDiffInvalidation, ValidityDormancyMode, ValidityOperator,
+    ValidityPredicate,
+};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_transaction_pool::{TransactionOrigin, TransactionPool};
+use revm::database::BundleState;
 use support::{BenchPool, build_pool, funded_signer, standard, validity};
 
 /// Standard transactions pending in reth, one per sender.
@@ -52,16 +61,39 @@ async fn add(pool: &BenchPool, transactions: Vec<BasePooledTransaction>) {
     }
 }
 
+/// A validity transaction blocked until a storage slot nobody writes holds one.
+fn dormant_validity(signer: &PrivateKeySigner, tip: u128) -> BasePooledTransaction {
+    let mut predicates =
+        validity(signer, 0, tip).validity_conditions().submitted().cloned().collect::<Vec<_>>();
+    predicates.push(ValidityPredicate::Storage {
+        address: Address::repeat_byte(0xcc),
+        slot: U256::ZERO,
+        mask: U256::MAX,
+        op: ValidityOperator::Equal,
+        value: U256::ONE,
+    });
+    standard(signer, 0, tip).with_validity_predicates(predicates)
+}
+
 /// A pool filled to the sizes above. `shared_lanes` senders hold both a resting validity
 /// transaction at nonce 0 and a standard transaction at nonce 1 paying `successor_tip`, which
 /// reth queues behind the gap.
 ///
 /// The runtime hosting the validation tasks is returned with the pool so it outlives the
 /// measurement.
-fn large_pool(shared_lanes: usize, successor_tip: u128) -> (BenchPool, tokio::runtime::Runtime) {
+fn large_pool(
+    shared_lanes: usize,
+    successor_tip: u128,
+    dormancy: ValidityDormancyMode,
+) -> (BenchPool, tokio::runtime::Runtime) {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let pool = runtime.block_on(async {
         let (pool, client) = build_pool(QUEUED_STANDARD);
+        let pool = pool.with_validity_dormancy(dormancy);
+        let resting_validity = |signer: &PrivateKeySigner, tip| match dormancy {
+            ValidityDormancyMode::Off => validity(signer, 0, tip),
+            ValidityDormancyMode::Enforce => dormant_validity(signer, tip),
+        };
         let pending: Vec<_> = (0..PENDING_STANDARD)
             .map(|index| standard(&funded_signer(&client), 0, 2 + index as u128 % 50))
             .collect();
@@ -71,7 +103,7 @@ fn large_pool(shared_lanes: usize, successor_tip: u128) -> (BenchPool, tokio::ru
             .collect();
         add(&pool, queued).await;
         let resting: Vec<_> = (0..VALIDITY - shared_lanes)
-            .map(|index| validity(&funded_signer(&client), 0, 2 + index as u128 % 50))
+            .map(|index| resting_validity(&funded_signer(&client), 2 + index as u128 % 50))
             .collect();
         add(&pool, resting).await;
         let mut shared = Vec::with_capacity(shared_lanes * 2);
@@ -81,6 +113,7 @@ fn large_pool(shared_lanes: usize, successor_tip: u128) -> (BenchPool, tokio::ru
             shared.push(standard(&signer, 1, successor_tip));
         }
         add(&pool, shared).await;
+        pool.advance_dormancy(1, &BundleState::default());
         pool
     });
     let size = pool.pool_size();
@@ -92,12 +125,13 @@ fn large_pool(shared_lanes: usize, successor_tip: u128) -> (BenchPool, tokio::ru
 fn best_transactions_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("txpool/best_transactions");
     group.sample_size(20);
-    for (name, shared_lanes, successor_tip) in [
-        ("isolated", 0, OUTBIDDING_TIP),
-        ("shared", SHARED_LANES, OUTBIDDING_TIP),
-        ("shared_waiting", SHARED_LANES, WAITING_TIP),
+    for (name, shared_lanes, successor_tip, dormancy) in [
+        ("isolated", 0, OUTBIDDING_TIP, ValidityDormancyMode::Off),
+        ("dormant", 0, OUTBIDDING_TIP, ValidityDormancyMode::Enforce),
+        ("shared", SHARED_LANES, OUTBIDDING_TIP, ValidityDormancyMode::Off),
+        ("shared_waiting", SHARED_LANES, WAITING_TIP, ValidityDormancyMode::Off),
     ] {
-        let (pool, _runtime) = large_pool(shared_lanes, successor_tip);
+        let (pool, _runtime) = large_pool(shared_lanes, successor_tip, dormancy);
         group.bench_with_input(BenchmarkId::new("snapshot", name), &pool, |b, pool| {
             b.iter(|| black_box(pool.best_transactions()));
         });

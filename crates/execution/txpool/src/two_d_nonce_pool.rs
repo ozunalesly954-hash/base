@@ -518,10 +518,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Sets whether validity transactions that cannot run yet are kept out of
     /// best-transactions snapshots. Call before inserting.
-    #[must_use]
-    pub(crate) fn with_dormancy(mut self, mode: ValidityDormancyMode) -> Self {
+    pub(crate) fn set_dormancy_mode(&mut self, mode: ValidityDormancyMode) {
         self.dormancy = Dormancy::new(mode);
-        self
     }
 
     pub(crate) const fn dormancy_mode(&self) -> ValidityDormancyMode {

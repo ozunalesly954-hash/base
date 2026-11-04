@@ -1768,7 +1768,8 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BasePooledTransaction, BestTransactionsHold, ValidityOperator, ValidityPredicate,
+        BasePooledTransaction, BestTransactionsHold, BuiltState, ValidityOperator,
+        ValidityPredicate,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -3110,6 +3111,37 @@ mod tests {
         assert_eq!(included_tx_count(outcome), 0);
         assert!(evicted.lock().unwrap().is_empty());
         assert_eq!(invalid.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn native_build_reports_pre_selection_and_sealed_state_to_the_pool() {
+        let tx = pool_transaction(0);
+        let sender = tx.sender();
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let block = ctx.parent().number + 1;
+        let provider = funded_provider(&[sender]);
+        let transactions =
+            TestParkableTransactions::recording(vec![tx], Arc::new(Mutex::new(Vec::new())));
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&reports);
+
+        Builder::new(|_, _| transactions)
+            .with_state_reports(move |number, state| {
+                let sealed = matches!(state, BuiltState::Bundle(_));
+                let sender_nonce_advanced = state.accounts().iter().any(|account| {
+                    account.address == sender && account.change.new_nonce > account.change.old_nonce
+                });
+                recorded.lock().unwrap().push((number, sealed, sender_nonce_advanced));
+            })
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+
+        assert_eq!(*reports.lock().unwrap(), vec![(block, false, false), (block, true, true)]);
     }
 
     #[test]

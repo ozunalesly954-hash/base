@@ -288,7 +288,8 @@ where
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
         let mut validity = self.validity.pool.write();
         let mode = validity.dormancy_mode();
-        *validity = Self::validity_pool(self.protocol_pool.config(), limits).with_dormancy(mode);
+        *validity = Self::validity_pool(self.protocol_pool.config(), limits);
+        validity.set_dormancy_mode(mode);
         drop(validity);
         self
     }
@@ -297,10 +298,7 @@ where
     /// builds. Call before sharing the pool.
     #[must_use]
     pub fn with_validity_dormancy(self, mode: ValidityDormancyMode) -> Self {
-        let mut validity = self.validity.pool.write();
-        let pool = std::mem::replace(&mut *validity, TwoDNoncePool::new(Default::default()));
-        *validity = pool.with_dormancy(mode);
-        drop(validity);
+        self.validity.pool.write().set_dormancy_mode(mode);
         self
     }
 
@@ -477,12 +475,13 @@ where
         removed
     }
 
+    fn dormancy_enforced(&self) -> bool {
+        self.validity.pool.read().dormancy_mode() == ValidityDormancyMode::Enforce
+    }
+
     /// Wakes the dormant validity transactions that canonical block `head`,
     /// whose changes `bundle` holds, may satisfy.
     fn wake_dormant_for_canonical(&self, head: u64, bundle: &BundleState) {
-        if self.validity.pool.read().dormancy_mode() == ValidityDormancyMode::Off {
-            return;
-        }
         let accounts = BuiltState::Bundle(bundle).accounts();
         let woken = self.validity.pool.write().wake_for_canonical(head, &accounts);
         ValidityPoolMetrics::dormant_wakes().record(woken as f64);
@@ -515,6 +514,9 @@ where
     /// Wakes every dormant validity transaction, for a feed position the pool
     /// cannot reconcile.
     pub fn wake_all_dormant_transactions(&self) {
+        if !self.dormancy_enforced() {
+            return;
+        }
         let mut validity = self.validity.pool.write();
         validity.wake_all_dormant();
         ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
@@ -1795,6 +1797,9 @@ where
     }
 
     fn advance_dormancy(&self, block_number: u64, bundle: &BundleState) {
+        if !self.dormancy_enforced() {
+            return;
+        }
         // Runs outside the admission lock: admission inserts ready, and the
         // classification only installs if no wake happened while it read state.
         self.wake_dormant_for_canonical(block_number, bundle);
@@ -2565,7 +2570,7 @@ where
     }
 
     fn report_built_state(&self, block_number: u64, state: BuiltState<'_>) {
-        if self.validity.pool.read().dormancy_mode() == ValidityDormancyMode::Off {
+        if !self.dormancy_enforced() {
             return;
         }
         let accounts = state.accounts();
@@ -7331,9 +7336,10 @@ mod tests {
             assert!(!in_best(&pool, root));
 
             set_slot(&client, 1);
-            pool.advance_dormancy(2, &slot_change(0, 1));
+            let false_dormant = advance_counting_false_dormancy(&pool, 2, &slot_change(0, 1));
 
             assert!(in_best(&pool, root) && in_best(&pool, bridged));
+            assert_eq!(false_dormant, 0, "the canonical change woke it, not the canary");
         }
 
         #[tokio::test]
@@ -7374,8 +7380,9 @@ mod tests {
             assert!(!in_best(&pool, root));
             pool.advance_dormancy(3, &empty_block());
             assert!(!in_best(&pool, root), "block 4 is still before the bound");
-            pool.advance_dormancy(4, &empty_block());
+            let false_dormant = advance_counting_false_dormancy(&pool, 4, &empty_block());
             assert!(in_best(&pool, root), "block 5 satisfies the bound");
+            assert_eq!(false_dormant, 0, "the release woke it, not the canary");
         }
 
         /// Only an anchored lane root can be dormant: a member behind a ready
@@ -7411,6 +7418,22 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn replacing_a_dormant_root_makes_its_lane_ready() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let dormant =
+                add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, dormant));
+
+            let replacement = add(&pool, validity_1559(&signer, 0, 2_000)).await;
+
+            assert!(pool.get(&dormant).is_none());
+            assert!(in_best(&pool, replacement));
+            assert_eq!(pool.validity.pool.read().dormant_len(), 0, "nothing stays dormant");
+        }
+
+        #[tokio::test]
         async fn nonce_free_transactions_become_dormant_and_wake() {
             let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
             let signer = funded_signer(&client);
@@ -7426,9 +7449,10 @@ mod tests {
             assert!(!in_best(&pool, nonce_free));
 
             set_slot(&client, 1);
-            pool.advance_dormancy(2, &slot_change(0, 1));
+            let false_dormant = advance_counting_false_dormancy(&pool, 2, &slot_change(0, 1));
 
             assert!(in_best(&pool, nonce_free));
+            assert_eq!(false_dormant, 0, "the canonical change woke it, not the canary");
         }
 
         #[tokio::test]
@@ -7454,7 +7478,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn wake_all_returns_every_dormant_transaction() {
+        async fn canonical_reorg_wakes_every_dormant_transaction() {
             let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
             let first = funded_signer(&client);
             let second = funded_signer(&client);
@@ -7465,7 +7489,19 @@ mod tests {
             pool.advance_dormancy(1, &empty_block());
             assert!(roots.iter().all(|root| !in_best(&pool, *root)));
 
-            pool.wake_all_dormant();
+            let (sender, receiver) = tokio::sync::broadcast::channel(1);
+            sender
+                .send(reth_provider::CanonStateNotification::<BasePrimitives>::Reorg {
+                    old: Arc::default(),
+                    new: Arc::default(),
+                })
+                .unwrap();
+            drop(sender);
+            crate::maintain_state_diff_invalidation(
+                pool.clone(),
+                tokio_stream::wrappers::BroadcastStream::new(receiver),
+            )
+            .await;
 
             assert!(roots.iter().all(|root| in_best(&pool, *root)));
         }
@@ -7520,7 +7556,15 @@ mod tests {
             assert!(!in_best(&pool, root), "the transaction was queued again");
         }
 
-        fn false_dormancy(recorder: &DebuggingRecorder) -> u64 {
+        /// Advances to canonical block `head` and returns how many dormant
+        /// transactions only the canary found runnable.
+        fn advance_counting_false_dormancy(
+            pool: &IntegrationPool,
+            head: u64,
+            bundle: &BundleState,
+        ) -> u64 {
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || pool.advance_dormancy(head, bundle));
             recorder
                 .snapshotter()
                 .snapshot()
@@ -7548,11 +7592,10 @@ mod tests {
 
             // The write that satisfies it never reaches the feed.
             set_slot(&client, 1);
-            let recorder = DebuggingRecorder::new();
-            metrics::with_local_recorder(&recorder, || pool.advance_dormancy(2, &empty_block()));
+            let false_dormant = advance_counting_false_dormancy(&pool, 2, &empty_block());
 
             assert!(in_best(&pool, root));
-            assert_eq!(false_dormancy(&recorder), 1);
+            assert_eq!(false_dormant, 1);
         }
     }
 }
