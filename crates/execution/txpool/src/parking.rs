@@ -124,6 +124,17 @@ where
     /// validity transactions it may satisfy before the canonical chain shows it. Reports only
     /// wake; they never make a transaction dormant. The default ignores them.
     fn report_built_state(&self, _block_number: u64, _state: crate::BuiltState<'_>) {}
+
+    /// Whether builds should collect the validity transactions they find unsatisfied for
+    /// [`Self::report_unsatisfied`]. The default declines.
+    fn collects_unsatisfied(&self) -> bool {
+        false
+    }
+
+    /// Reports validity transactions a build found unsatisfied, so the pool re-classifies them at
+    /// the next canonical block instead of offering them until something else changes. Never
+    /// takes the pool's store locks. The default ignores them.
+    fn report_unsatisfied(&self, _hashes: Vec<alloy_primitives::TxHash>) {}
 }
 
 /// Lane-aware parking over an existing best-transactions iterator.

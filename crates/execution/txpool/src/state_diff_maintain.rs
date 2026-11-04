@@ -73,7 +73,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             Some(Ok(notification)) => notification,
             Some(Err(BroadcastStreamRecvError::Lagged(missed))) => {
                 let removed = pool.invalidate_all_tracked(InvalidationCause::FeedGap);
-                pool.wake_all_dormant();
+                run_blocking(&pool, StateDiffInvalidation::wake_all_dormant).await;
                 warn!(
                     missed = missed,
                     removed = removed,
@@ -89,7 +89,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             // back the reverted segment. Correct targeted handling would need
             // both key sets, so conservatively flush this exceptional path.
             let removed = pool.invalidate_all_tracked(InvalidationCause::Reorg);
-            pool.wake_all_dormant();
+            run_blocking(&pool, StateDiffInvalidation::wake_all_dormant).await;
             warn!(
                 removed = removed,
                 "canonical chain reorged; invalidated all guarded transactions"
@@ -110,7 +110,20 @@ pub async fn maintain_state_diff_invalidation<P, N>(
                 );
             }
         }
-        pool.advance_dormancy(committed.tip().number(), bundle);
+        let block_number = committed.tip().number();
+        run_blocking(&pool, move |pool| {
+            pool.advance_dormancy(block_number, &committed.execution_outcome().bundle);
+        })
+        .await;
+    }
+}
+
+/// Runs dormancy work that reads state or walks every dormant transaction on a blocking thread,
+/// awaiting it so notifications are still processed in order.
+async fn run_blocking<P: StateDiffInvalidation>(pool: &P, work: impl FnOnce(&P) + Send + 'static) {
+    let pool = pool.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || work(&pool)).await {
+        warn!(error = %error, "dormancy maintenance task failed");
     }
 }
 

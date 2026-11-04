@@ -208,6 +208,7 @@ where
         + Sync
         + 'a,
         report_state: impl Fn(u64, BuiltState<'_>) + 'a,
+        report_unsatisfied: Option<Box<dyn FnOnce(Vec<TxHash>) + 'a>>,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
         Txs: ParkablePayloadTransactions<
@@ -235,12 +236,15 @@ where
         tracing::Span::current().record("parent_num", ctx.parent().number());
 
         let pool = self.pool.clone();
-        let builder = Builder::new(best)
+        let mut builder = Builder::new(best)
             .with_permanent_eviction(move |hashes| {
                 let _ = pool.remove_transactions(hashes);
             })
             .with_resting_predicates(self.resting_predicates.clone())
             .with_state_reports(report_state);
+        if let Some(report) = report_unsatisfied {
+            builder = builder.with_unsatisfied_reports(report);
+        }
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -328,6 +332,10 @@ where
                 )
             },
             |block_number, state| self.pool.report_built_state(block_number, state),
+            self.pool.collects_unsatisfied().then(|| {
+                Box::new(|hashes| self.pool.report_unsatisfied(hashes))
+                    as Box<dyn FnOnce(Vec<TxHash>) + '_>
+            }),
         )
     }
 
@@ -360,6 +368,7 @@ where
                 NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
             },
             |_, _| {},
+            None,
         )?
         .into_payload()
         .ok_or_else(|| PayloadBuilderError::MissingPayload)
@@ -408,6 +417,9 @@ pub struct Builder<'a, Txs> {
     /// satisfy.
     #[debug(skip)]
     report_state: Box<dyn Fn(u64, BuiltState<'_>) + 'a>,
+    /// Reports the validity transactions selection found unsatisfied to the pool, when it wants them.
+    #[debug(skip)]
+    report_unsatisfied: Option<Box<dyn FnOnce(Vec<TxHash>) + 'a>>,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -423,7 +435,15 @@ impl<'a, Txs> Builder<'a, Txs> {
             evict_permanently_rejected: Box::new(|_| {}),
             resting_predicates: None,
             report_state: Box::new(|_, _| {}),
+            report_unsatisfied: None,
         }
+    }
+
+    /// Sets the callback that receives the validity transactions selection found unsatisfied, so
+    /// the pool can re-classify them. Without one, the build does not collect them.
+    pub fn with_unsatisfied_reports(mut self, report: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
+        self.report_unsatisfied = Some(Box::new(report));
+        self
     }
 
     /// Sets the callback that reports state the build wrote, before selection and once sealed,
@@ -469,7 +489,13 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, report_state } = self;
+        let Self {
+            best,
+            evict_permanently_rejected,
+            resting_predicates,
+            report_state,
+            report_unsatisfied,
+        } = self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -538,8 +564,15 @@ impl<Txs> Builder<'_, Txs> {
                 .as_ref()
                 .filter(|_| ctx.builder_config.resting_predicate_mode.is_enforced());
             let best_txs = best(ctx.best_transaction_attributes(builder.evm_mut().block()), hold);
+            info.unsatisfied_validity_txs = report_unsatisfied.is_some().then(Vec::new);
             let cancelled =
                 ctx.execute_best_transactions(&mut info, &mut builder, best_txs, resting.as_ref())?;
+            if let (Some(report), Some(unsatisfied)) =
+                (report_unsatisfied, info.unsatisfied_validity_txs.take())
+                && !unsatisfied.is_empty()
+            {
+                report(unsatisfied);
+            }
             if !info.permanently_rejected_txs.is_empty() {
                 let rejected = std::mem::take(&mut info.permanently_rejected_txs);
                 let count = rejected.len();
@@ -743,6 +776,9 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
+    /// Validity transactions selection found unsatisfied, collected only when the pool asked to be
+    /// told about them.
+    pub unsatisfied_validity_txs: Option<Vec<TxHash>>,
 }
 
 impl ExecutionInfo {
@@ -755,6 +791,7 @@ impl ExecutionInfo {
             inclusion: InclusionTracker::default(),
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
+            unsatisfied_validity_txs: None,
         }
     }
 
@@ -1260,6 +1297,9 @@ where
                         expired: false,
                     }) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::NotSatisfied, 1);
+                        if let Some(unsatisfied) = info.unsatisfied_validity_txs.as_mut() {
+                            unsatisfied.push(tx_hash);
+                        }
                         trace!(
                             target: "payload_builder",
                             tx_hash = ?tx_hash,
@@ -3142,6 +3182,34 @@ mod tests {
             .expect("payload must build");
 
         assert_eq!(*reports.lock().unwrap(), vec![(block, false, false), (block, true, true)]);
+    }
+
+    #[test]
+    fn native_build_reports_unsatisfied_validity_transactions_to_the_pool() {
+        let gated = pool_transaction_to(0, Address::repeat_byte(0x58), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::Balance {
+                address: Address::repeat_byte(0x47),
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let gated_hash = *gated.hash();
+        let provider = funded_provider(&[gated.sender()]);
+        let transactions =
+            TestParkableTransactions::recording(vec![gated], Arc::new(Mutex::new(Vec::new())));
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&reported);
+
+        Builder::new(|_, _| transactions)
+            .with_unsatisfied_reports(move |hashes| recorded.lock().unwrap().extend(hashes))
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                pool_payload_context(DENIM_TIMESTAMP),
+            )
+            .expect("payload must build");
+
+        assert_eq!(*reported.lock().unwrap(), vec![gated_hash]);
     }
 
     #[test]

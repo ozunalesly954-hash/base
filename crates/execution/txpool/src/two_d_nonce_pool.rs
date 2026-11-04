@@ -485,8 +485,6 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
 /// Dormancy candidates taken for classification, with the state they must be classified for.
 #[derive(Debug)]
 pub(crate) struct DormancyBatch<T: BasePooledTx> {
-    /// [`TwoDNoncePool`]'s dormancy generation when the batch was taken.
-    pub generation: u64,
     /// The block the candidates are classified for.
     pub context: PredicateContext,
     /// Ready transactions to classify.
@@ -520,10 +518,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// best-transactions snapshots. Call before inserting.
     pub(crate) fn set_dormancy_mode(&mut self, mode: ValidityDormancyMode) {
         self.dormancy = Dormancy::new(mode);
-    }
-
-    pub(crate) const fn dormancy_mode(&self) -> ValidityDormancyMode {
-        self.dormancy.mode()
     }
 
     /// Number of dormant transactions.
@@ -1423,9 +1417,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// the canary's next dormant ones, to classify without holding the pool
     /// lock. `None` while dormancy is off or the canonical head is unknown;
     /// the queue then waits.
-    pub(crate) fn take_dormancy_batch(&mut self) -> Option<DormancyBatch<T>> {
+    pub(crate) fn take_dormancy_batch(
+        &mut self,
+        reported: impl IntoIterator<Item = TxHash>,
+    ) -> Option<DormancyBatch<T>> {
         if !self.dormancy.is_enforced() {
             return None;
+        }
+        for hash in reported {
+            self.dormancy.enqueue(hash);
         }
         let context = self.dormancy.next_block_context()?;
         let candidates = self
@@ -1441,24 +1441,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .into_iter()
             .filter_map(|hash| self.hashes.get(&hash).cloned())
             .collect();
-        Some(DormancyBatch { generation: self.dormancy.generation(), context, candidates, canary })
+        Some(DormancyBatch { context, candidates, canary })
     }
 
-    /// Installs the classifications of a batch taken at `generation`. When a
-    /// wake has happened since, the candidates stay ready and are queued again.
-    /// Canary transactions found runnable are woken; returns how many.
+    /// Installs a batch's classifications, deciding per transaction against
+    /// the pool as it is now: a candidate is parked only while it is still a
+    /// ready dormancy candidate and builder reports have not fenced its
+    /// blocker. Canary transactions still dormant and found runnable are
+    /// woken; returns how many.
+    ///
+    /// Canonical wakes run on the same task as classification, so they never
+    /// land between taking and installing a batch; builder reports that do
+    /// are caught by the fence.
     pub(crate) fn install_dormancy(
         &mut self,
-        generation: u64,
         candidates: Vec<(TxHash, DormancyClassification)>,
         canary: Vec<(TxHash, DormancyClassification)>,
     ) -> usize {
-        if generation != self.dormancy.generation() {
-            for (hash, _) in candidates {
-                self.dormancy.enqueue(hash);
-            }
-            return 0;
-        }
         for (hash, classification) in candidates {
             if let DormancyClassification::Dormant { predicate, release_block } = classification {
                 self.park(hash, predicate, release_block);

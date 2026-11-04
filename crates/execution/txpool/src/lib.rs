@@ -59,7 +59,8 @@ pub use predicate_index::{
 
 mod dormancy;
 pub use dormancy::{
-    DORMANCY_CANARY_BUDGET, DORMANCY_FENCE_CAPACITY, DormancyClassification, ValidityDormancyMode,
+    DORMANCY_CANARY_BUDGET, DORMANCY_FENCE_CAPACITY, DORMANCY_UNSATISFIED_CAPACITY,
+    DormancyClassification, ValidityDormancyMode,
 };
 
 mod block_expiry;

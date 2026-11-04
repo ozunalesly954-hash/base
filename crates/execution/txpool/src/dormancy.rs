@@ -26,6 +26,10 @@ pub const DORMANCY_FENCE_CAPACITY: usize = 65_536;
 /// Dormant transactions the canary re-evaluates per canonical block.
 pub const DORMANCY_CANARY_BUDGET: usize = 64;
 
+/// Most unsatisfied-transaction reports kept between canonical blocks; later ones are dropped,
+/// leaving those transactions ready.
+pub const DORMANCY_UNSATISFIED_CAPACITY: usize = 65_536;
+
 /// Whether the validity pool keeps transactions whose predicates cannot hold yet out of the
 /// best-transactions snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -119,6 +123,32 @@ impl DormancyClassification {
     }
 }
 
+/// Builder reports waiting to be applied to the validity pool off the build path.
+#[derive(Debug, Default)]
+pub(crate) struct PendingDormancyReports {
+    built: Vec<(u64, Vec<AccountTransition>)>,
+    unsatisfied: Vec<TxHash>,
+}
+
+impl PendingDormancyReports {
+    pub(crate) fn push_built(&mut self, block: u64, accounts: Vec<AccountTransition>) {
+        self.built.push((block, accounts));
+    }
+
+    pub(crate) fn push_unsatisfied(&mut self, hashes: impl IntoIterator<Item = TxHash>) {
+        let room = DORMANCY_UNSATISFIED_CAPACITY.saturating_sub(self.unsatisfied.len());
+        self.unsatisfied.extend(hashes.into_iter().take(room));
+    }
+
+    pub(crate) fn take_built(&mut self) -> Vec<(u64, Vec<AccountTransition>)> {
+        std::mem::take(&mut self.built)
+    }
+
+    pub(crate) fn take_unsatisfied(&mut self) -> Vec<TxHash> {
+        std::mem::take(&mut self.unsatisfied)
+    }
+}
+
 /// Where a dormant transaction sits in the validity pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DormantSlot {
@@ -150,8 +180,6 @@ pub(crate) struct Dormancy {
     /// Parking is suspended until the canonical head reaches this block.
     fence_all_until: Option<u64>,
     head: Option<u64>,
-    /// Advanced by every wake source, so a classification can tell whether its state is stale.
-    generation: u64,
 }
 
 impl Dormancy {
@@ -166,20 +194,11 @@ impl Dormancy {
             fence: HashMap::default(),
             fence_all_until: None,
             head: None,
-            generation: 0,
         }
-    }
-
-    pub(crate) const fn mode(&self) -> ValidityDormancyMode {
-        self.mode
     }
 
     pub(crate) const fn is_enforced(&self) -> bool {
         matches!(self.mode, ValidityDormancyMode::Enforce)
-    }
-
-    pub(crate) const fn generation(&self) -> u64 {
-        self.generation
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -262,7 +281,6 @@ impl Dormancy {
         head: u64,
         accounts: &[AccountTransition],
     ) -> Vec<TxHash> {
-        self.generation += 1;
         self.head = Some(head);
         self.fence.retain(|_, block| *block > head);
         if self.fence_all_until.is_some_and(|block| block <= head) {
@@ -284,7 +302,6 @@ impl Dormancy {
         block: u64,
         accounts: &[AccountTransition],
     ) -> Vec<TxHash> {
-        self.generation += 1;
         for account in accounts {
             let Some(locations) = account.written_locations() else {
                 self.fence_all_until = self.fence_all_until.max(Some(block));
@@ -303,8 +320,7 @@ impl Dormancy {
     }
 
     /// Returns every dormant transaction, for a wake that cannot be targeted.
-    pub(crate) fn wake_all(&mut self) -> Vec<TxHash> {
-        self.generation += 1;
+    pub(crate) fn wake_all(&self) -> Vec<TxHash> {
         self.index.hashes().collect()
     }
 

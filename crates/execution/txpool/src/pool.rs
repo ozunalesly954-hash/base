@@ -47,6 +47,7 @@ use crate::{
     ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
     StateDiffInvalidation, ValidityDormancyMode, ValidityPoolLimits, ValidityPoolMetrics,
     best::{BridgedDescendants, MergeBestTransactions},
+    dormancy::PendingDormancyReports,
     two_d_nonce_pool::{
         InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
     },
@@ -184,6 +185,11 @@ pub struct BaseTransactionPool<
     /// deadline eviction, so a same-nonce submission cannot race the sweep.
     /// Validation itself remains outside this lock.
     protocol_admission_lock: Arc<Mutex<()>>,
+    /// Whether the validity pool keeps dormant transactions out of builds.
+    dormancy: ValidityDormancyMode,
+    /// Builder reports waiting to reach the validity pool. A separate lock, so
+    /// builders never wait on the validity pool to report.
+    dormancy_reports: Arc<Mutex<PendingDormancyReports>>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -219,6 +225,8 @@ where
             block_expiry: Arc::clone(&self.block_expiry),
             published_flashblock: Arc::clone(&self.published_flashblock),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
+            dormancy: self.dormancy,
+            dormancy_reports: Arc::clone(&self.dormancy_reports),
         }
     }
 }
@@ -267,6 +275,8 @@ where
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             published_flashblock: Arc::new(RwLock::new(None)),
             protocol_admission_lock: Arc::new(Mutex::new(())),
+            dormancy: ValidityDormancyMode::Off,
+            dormancy_reports: Arc::default(),
         }
     }
 
@@ -287,9 +297,8 @@ where
     #[must_use]
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
         let mut validity = self.validity.pool.write();
-        let mode = validity.dormancy_mode();
         *validity = Self::validity_pool(self.protocol_pool.config(), limits);
-        validity.set_dormancy_mode(mode);
+        validity.set_dormancy_mode(self.dormancy);
         drop(validity);
         self
     }
@@ -297,8 +306,9 @@ where
     /// Configures whether the validity pool keeps dormant transactions out of
     /// builds. Call before sharing the pool.
     #[must_use]
-    pub fn with_validity_dormancy(self, mode: ValidityDormancyMode) -> Self {
+    pub fn with_validity_dormancy(mut self, mode: ValidityDormancyMode) -> Self {
         self.validity.pool.write().set_dormancy_mode(mode);
+        self.dormancy = mode;
         self
     }
 
@@ -476,22 +486,44 @@ where
     }
 
     fn dormancy_enforced(&self) -> bool {
-        self.validity.pool.read().dormancy_mode() == ValidityDormancyMode::Enforce
+        self.dormancy == ValidityDormancyMode::Enforce
+    }
+
+    /// Applies builder state reports that have not reached the validity pool
+    /// yet. Callers about to decide on parking call this first, so a deferred
+    /// report is never overtaken by a classification it should fence.
+    fn apply_pending_built_state(&self, validity: &mut TwoDNoncePool<T>) {
+        let reports = self.dormancy_reports.lock().take_built();
+        for (block, accounts) in reports {
+            validity.wake_for_builder(block, &accounts);
+        }
+    }
+
+    /// Applies every pending builder state report to the validity pool.
+    pub fn apply_pending_dormancy_reports(&self) {
+        let mut validity = self.validity.pool.write();
+        self.apply_pending_built_state(&mut validity);
+        ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
     }
 
     /// Wakes the dormant validity transactions that canonical block `head`,
     /// whose changes `bundle` holds, may satisfy.
     fn wake_dormant_for_canonical(&self, head: u64, bundle: &BundleState) {
         let accounts = BuiltState::Bundle(bundle).accounts();
-        let woken = self.validity.pool.write().wake_for_canonical(head, &accounts);
+        let mut validity = self.validity.pool.write();
+        self.apply_pending_built_state(&mut validity);
+        let woken = validity.wake_for_canonical(head, &accounts);
         ValidityPoolMetrics::dormant_wakes().record(woken as f64);
     }
 
-    /// Classifies queued dormancy candidates, and re-evaluates the canary's
-    /// share of dormant transactions, against `db` without holding the pool
-    /// lock, then installs the results unless a wake happened meanwhile.
+    /// Classifies queued dormancy candidates, transactions builds reported
+    /// unsatisfied, and the canary's share of dormant transactions against
+    /// `db` without holding the pool lock, then installs what still applies.
     fn classify_dormancy<DB: Database>(&self, db: &mut DB) {
-        let Some(batch) = self.validity.pool.write().take_dormancy_batch() else { return };
+        let reported = self.dormancy_reports.lock().take_unsatisfied();
+        let Some(batch) = self.validity.pool.write().take_dormancy_batch(reported) else {
+            return;
+        };
         let mut classify = |transactions: Vec<Arc<ValidPoolTransaction<T>>>| {
             transactions
                 .iter()
@@ -507,7 +539,8 @@ where
         let candidates = classify(batch.candidates);
         let canary = classify(batch.canary);
         let mut validity = self.validity.pool.write();
-        let false_dormant = validity.install_dormancy(batch.generation, candidates, canary);
+        self.apply_pending_built_state(&mut validity);
+        let false_dormant = validity.install_dormancy(candidates, canary);
         ValidityPoolMetrics::record_dormancy(validity.dormant_len(), false_dormant);
     }
 
@@ -1801,7 +1834,7 @@ where
             return;
         }
         // Runs outside the admission lock: admission inserts ready, and the
-        // classification only installs if no wake happened while it read state.
+        // install re-checks each transaction against the pool as it is then.
         self.wake_dormant_for_canonical(block_number, bundle);
         match self.validator().validator().client().latest() {
             Ok(state) => self.classify_dormancy(&mut StateProviderDatabase::new(
@@ -2569,14 +2602,36 @@ where
         )
     }
 
+    /// Pre-selection writes are applied at once so this block's selection sees
+    /// what they wake. A sealed block's report is queued and applied on a
+    /// blocking thread, never taking the validity pool lock on the build path;
+    /// classification and canonical maintenance apply queued reports first.
     fn report_built_state(&self, block_number: u64, state: BuiltState<'_>) {
         if !self.dormancy_enforced() {
             return;
         }
         let accounts = state.accounts();
-        let mut validity = self.validity.pool.write();
-        validity.wake_for_builder(block_number, &accounts);
-        ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
+        if let BuiltState::Transitions(_) = state {
+            let mut validity = self.validity.pool.write();
+            validity.wake_for_builder(block_number, &accounts);
+            ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
+            return;
+        }
+        self.dormancy_reports.lock().push_built(block_number, accounts);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            runtime.spawn_blocking(move || pool.apply_pending_dormancy_reports());
+        }
+    }
+
+    fn collects_unsatisfied(&self) -> bool {
+        self.dormancy_enforced()
+    }
+
+    fn report_unsatisfied(&self, hashes: Vec<TxHash>) {
+        if self.dormancy_enforced() {
+            self.dormancy_reports.lock().push_unsatisfied(hashes);
+        }
     }
 }
 
@@ -7230,7 +7285,7 @@ mod tests {
             debugging::{DebugValue, DebuggingRecorder},
         };
         use revm::{
-            database::{AccountStatus, BundleAccount, InMemoryDB, states::StorageSlot},
+            database::{AccountStatus, BundleAccount, states::StorageSlot},
             primitives::HashMap as RevmHashMap,
             state::{AccountInfo, Bytecode},
         };
@@ -7278,6 +7333,11 @@ mod tests {
 
         /// A canonical block that moved `SLOT` from `old` to `new`.
         fn slot_change(old: u64, new: u64) -> BundleState {
+            storage_change(CONTRACT, SLOT, old, new)
+        }
+
+        /// A block that moved `address`'s `slot` from `old` to `new`.
+        fn storage_change(address: Address, slot: U256, old: u64, new: u64) -> BundleState {
             let mut account = BundleAccount {
                 info: Some(AccountInfo::default()),
                 original_info: Some(AccountInfo::default()),
@@ -7285,14 +7345,14 @@ mod tests {
                 status: AccountStatus::Changed,
             };
             account.storage.insert(
-                SLOT,
+                slot,
                 StorageSlot {
                     previous_or_original_value: U256::from(old),
                     present_value: U256::from(new),
                 },
             );
             BundleState {
-                state: RevmHashMap::from_iter([(CONTRACT, account)]),
+                state: RevmHashMap::from_iter([(address, account)]),
                 ..Default::default()
             }
         }
@@ -7465,6 +7525,7 @@ mod tests {
 
             let built = slot_change(0, 1);
             pool.report_built_state(2, BuiltState::Bundle(&built));
+            pool.apply_pending_dormancy_reports();
             assert!(in_best(&pool, root), "the builder's block 2 satisfies it");
 
             // Latest state still predates block 2, so classification fails the
@@ -7506,54 +7567,94 @@ mod tests {
             assert!(roots.iter().all(|root| in_best(&pool, *root)));
         }
 
-        /// Reads `CONTRACT` storage at zero and, on the first read, lets a
-        /// builder report land mid-classification.
+        /// Reads every slot as zero and, on the first storage read, lets a
+        /// builder report of `report` land mid-classification.
         struct RacingDatabase<'a> {
             pool: &'a IntegrationPool,
-            inner: InMemoryDB,
+            report: BundleState,
             raced: bool,
         }
 
         impl revm::Database for RacingDatabase<'_> {
             type Error = Infallible;
 
-            fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-                self.inner.basic(address)
+            fn basic(&mut self, _: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                Ok(None)
             }
 
-            fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-                self.inner.code_by_hash(code_hash)
+            fn code_by_hash(&mut self, _: B256) -> Result<Bytecode, Self::Error> {
+                Ok(Bytecode::default())
             }
 
-            fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+            fn storage(&mut self, _: Address, _: U256) -> Result<U256, Self::Error> {
                 if !self.raced {
                     self.raced = true;
-                    self.pool.report_built_state(2, BuiltState::Bundle(&empty_block()));
+                    self.pool.report_built_state(2, BuiltState::Bundle(&self.report));
                 }
-                self.inner.storage(address, index)
+                Ok(U256::ZERO)
             }
 
-            fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-                self.inner.block_hash(number)
+            fn block_hash(&mut self, _: u64) -> Result<B256, Self::Error> {
+                Ok(B256::ZERO)
             }
         }
 
+        /// A builder report landing while a batch is classified affects only
+        /// the transactions whose blocker it wrote.
+        #[rstest]
+        #[case::unrelated_location(storage_change(CONTRACT, U256::from(2), 0, 1), false)]
+        #[case::blocker_location(slot_change(0, 1), true)]
         #[tokio::test]
-        async fn classification_overtaken_by_a_wake_leaves_the_transaction_ready() {
+        async fn builder_report_during_classification_fences_only_its_locations(
+            #[case] report: BundleState,
+            #[case] stays_ready: bool,
+        ) {
             let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
             let signer = funded_signer(&client);
             pool.advance_dormancy(1, &empty_block());
             let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
 
-            pool.classify_dormancy(&mut RacingDatabase {
-                pool: &pool,
-                inner: InMemoryDB::default(),
-                raced: false,
-            });
-            assert!(in_best(&pool, root), "a stale classification is discarded");
+            pool.classify_dormancy(&mut RacingDatabase { pool: &pool, report, raced: false });
 
-            pool.classify_dormancy(&mut InMemoryDB::default());
-            assert!(!in_best(&pool, root), "the transaction was queued again");
+            assert_eq!(in_best(&pool, root), stays_ready);
+        }
+
+        #[tokio::test]
+        async fn a_sealed_block_report_not_yet_applied_still_fences_classification() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            // Outside a runtime the report stays queued, as if its background
+            // apply had not run yet when the next canonical notification lands.
+            let built = slot_change(0, 1);
+            std::thread::scope(|scope| {
+                scope.spawn(|| pool.report_built_state(2, BuiltState::Bundle(&built)));
+            });
+            pool.advance_dormancy(1, &empty_block());
+
+            assert!(in_best(&pool, root), "the queued report woke it and fences its blocker");
+        }
+
+        #[tokio::test]
+        async fn a_ready_root_reported_unsatisfied_is_parked_at_the_next_block() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            set_slot(&client, 1);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(in_best(&pool, root), "classified ready while the slot holds one");
+
+            set_slot(&client, 0);
+            pool.advance_dormancy(2, &slot_change(1, 0));
+            assert!(in_best(&pool, root), "nothing re-classifies a ready root on its own");
+
+            pool.report_unsatisfied(vec![root]);
+            pool.advance_dormancy(3, &empty_block());
+
+            assert!(!in_best(&pool, root));
         }
 
         /// Advances to canonical block `head` and returns how many dormant
