@@ -198,15 +198,19 @@ Removal, replacement, eviction and expiry treat a dormant transaction like any
 other pooled transaction, and a lane whose root changes is ready again.
 
 **Classification.** Admission inserts a transaction as ready and queues it.
-After each canonical block, the canonical state-diff maintenance task evaluates
-queued and woken transactions against the latest state, outside the admission
-lock, for the next block number. A transaction is dormant when its block-number
-lower bound or one of its balance, nonce or storage predicates fails; it is
-indexed under that one blocking predicate. Flashblock-index predicates never
-make a transaction dormant, and a transaction whose block bounds have already
-passed is left to block expiry. Results are installed only if no wake happened
-since the evaluation started; otherwise the transactions stay ready and are
-queued again.
+The native builder also queues each validity transaction its selection finds
+unsatisfied, so a root that was ready and later stopped matching is checked
+again. After each canonical block, the canonical state-diff maintenance task
+evaluates queued and woken transactions against the latest state, on a blocking
+thread outside the admission lock, for the next block number. A transaction is
+dormant when its block-number lower bound or one of its balance, nonce or
+storage predicates fails; it is indexed under that one blocking predicate.
+Flashblock-index predicates never make a transaction dormant, and a transaction
+whose block bounds have already passed is left to block expiry. Each result is
+installed against the pool as it is then: a transaction is parked only if it is
+still pooled, still a ready root or nonce-free transaction, and no builder
+report has fenced its blocker. A fenced transaction stays ready and is queued
+again.
 
 **Wakes.** A wake makes a dormant transaction ready and queues it for
 re-evaluation, which parks it again under whichever predicate still fails.
@@ -215,15 +219,19 @@ re-evaluation, which parks it again under whichever predicate still fails.
   next block reaches. Empty blocks still advance the head.
 - A reorg or a gap in the canonical-state feed wakes every dormant transaction.
 - The native builder reports the writes it makes before selection (deposits and
-  system calls) and the state of each sealed block. Reports only wake. Until
-  the canonical block with that number is applied, a transaction whose blocking
-  location a report touched is not parked; past 65,536 remembered locations, or
-  after a report that destroyed an account, nothing is parked until then.
+  system calls), applied at once, and the state of each sealed block, applied
+  on a background thread so the build never waits on the validity pool. Queued
+  reports are applied before any canonical block is processed or any result is
+  installed. Reports only wake. Until the canonical block with that number is
+  applied, a transaction whose blocking location a report touched is not
+  parked; past 65,536 remembered locations, or after a report that destroyed an
+  account, nothing is parked until then.
 - A canary re-evaluates up to 64 dormant transactions per canonical block. One
   that matches is woken and counted as a false dormancy.
 
-Every failure mode errs toward ready: a stale evaluation, a state read error,
-an overflowing fence or an unknown feed position leaves transactions ready.
+Every failure mode errs toward ready: a state read error, an overflowing fence,
+more than 65,536 unsatisfied reports between canonical blocks, or an unknown
+feed position leaves transactions ready.
 
 **Modes.** `--rollup.validity-dormancy off|enforce`, default `off`. `off`
 classifies nothing and builds the same snapshot as before. `enforce` keeps
