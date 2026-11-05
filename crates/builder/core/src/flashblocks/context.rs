@@ -13,7 +13,9 @@ use alloy_primitives::{Address, BlockHash, Bytes, TxHash, U256};
 use alloy_rpc_types_eth::Withdrawals;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned, DepositReceipt, OpTxType};
-use base_common_evm::{BaseReceiptBuilder, BaseSpecId, Eip8130CommittedPhases, L1BlockInfo};
+use base_common_evm::{
+    BaseReceiptBuilder, BaseSpecId, Eip8130CommittedPhases, L1BlockInfo, MeteredGas,
+};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_eip8130::IntrinsicGas;
 use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
@@ -1290,6 +1292,10 @@ impl BasePayloadBuilderCtx {
                 }
             };
             let eip8130_committed_phases = Eip8130CommittedPhases::take();
+            // Taken alongside: the gas this transaction metered, for the accepted event. `None`
+            // only if the transaction never reached settlement, which an included user
+            // transaction always does; the billed gas is then the best available figure.
+            let metered_gas = MeteredGas::take();
 
             let execution_time = execution_start_time.elapsed();
 
@@ -1376,6 +1382,7 @@ impl BasePayloadBuilderCtx {
                     BuilderAcceptedEventData::new(
                         if is_success { "success" } else { "reverted" },
                         gas_used,
+                        metered_gas.unwrap_or_else(|| MeteredGas::new(gas_used)),
                         info,
                         limits,
                         Some(&tx_resources),

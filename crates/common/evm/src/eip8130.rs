@@ -88,7 +88,7 @@ use revm::{
 use crate::{
     BaseContext, BaseContextTr, BaseEvm, BaseFeature, BaseHaltReason, BaseSpecId, BaseTime,
     BaseTransaction, BaseTransactionError, BaseTxTr, Eip8130CommittedPhases, Eip8130ExecutionMode,
-    L1BlockInfo, handler::BaseHandler,
+    L1BlockInfo, MeteredGas, handler::BaseHandler,
 };
 
 /// EIP-3529 maximum gas refund quotient: refunds are capped at `gas_used / 5`.
@@ -255,6 +255,7 @@ impl Eip8130Executor {
         // the `transact` caller's `take`), so this transaction's result can only
         // ever carry its own count. See [`Eip8130CommittedPhases`] panic safety.
         Eip8130CommittedPhases::clear();
+        MeteredGas::clear();
 
         // The signed envelope is cloned out of the context because the pipeline
         // borrows `ctx` mutably (journal/account access) while needing the
@@ -448,6 +449,14 @@ impl Eip8130Executor {
         // for the next transaction; only the allocation-free result construction
         // below runs before the caller's `take`.
         Eip8130CommittedPhases::set(calls.committed_phases);
+        // Likewise the metered gas, for the builder's transaction events: what this
+        // transaction would have been billed without gas-limit billing, and the
+        // payer-authentication gas the reserved budget adds on top of `gas_limit`.
+        MeteredGas {
+            gas_used: Self::metered_gas_used(&outcome, &calls),
+            payer_auth_gas: Some(outcome.payer_floor),
+        }
+        .set();
 
         // The gas refund is already folded into `gas_used` (via `net_used` in
         // `settle_fees`), so the `refunded` counter is left 0.
@@ -2913,6 +2922,8 @@ mod tests {
     struct Settlement {
         success: bool,
         gas_used: u64,
+        /// What the executor published for the builder's events.
+        metered: MeteredGas,
         paid: U256,
         state: EvmState,
         tip: U256,
@@ -2952,12 +2963,14 @@ mod tests {
         payer: Address,
     ) -> Settlement {
         let outcome = evm.transact_raw(into_base_tx(signed)).expect("tx should execute");
+        let metered = MeteredGas::take().expect("a settled transaction publishes its metered gas");
         let balance = |address: Address| {
             outcome.state.get(&address).map(|acc| acc.info.balance).unwrap_or_default()
         };
         Settlement {
             success: outcome.result.is_success(),
             gas_used: outcome.result.tx_gas_used(),
+            metered,
             paid: settlement_funding() - balance(payer),
             tip: balance(BENEFICIARY),
             burned: balance(Predeploys::BASE_FEE_VAULT),
@@ -3019,6 +3032,12 @@ mod tests {
         let billed = settle(BaseUpgrade::Everest, &signed, sender, &contracts);
         assert!(billed.success);
         assert_eq!(billed.gas_used, gas_limit, "result must report the reserved budget");
+        // The metered gas survives for telemetry; a self-paid transaction reserves no
+        // payer authentication, so the reserved budget is the limit alone.
+        assert_eq!(
+            billed.metered,
+            MeteredGas { gas_used: metered.tx_gas_used(), payer_auth_gas: Some(0) }
+        );
         assert_eq!(billed.tip, U256::from(priority_fee) * U256::from(gas_limit));
         assert_eq!(billed.burned, U256::from(BASE_FEE) * U256::from(gas_limit));
         assert_eq!(billed.operator_fee, operator_fee(gas_limit));
@@ -3060,6 +3079,10 @@ mod tests {
         let billed = settle(BaseUpgrade::Everest, &signed, sender, &contracts);
         assert!(!billed.success, "the call must still revert");
         assert_eq!(billed.gas_used, gas_limit, "result must report the reserved budget");
+        assert_eq!(
+            billed.metered,
+            MeteredGas { gas_used: metered.tx_gas_used(), payer_auth_gas: Some(0) }
+        );
         assert_eq!(billed.tip, U256::from(priority_fee) * U256::from(gas_limit));
         assert_eq!(billed.burned, U256::from(BASE_FEE) * U256::from(gas_limit));
         assert_eq!(billed.operator_fee, operator_fee(gas_limit));
@@ -3119,7 +3142,22 @@ mod tests {
         let declared = sign(TxEip8130 { gas_limit: estimate_gas + RESIGN_SLACK, ..tx });
         let billed = settle(BaseUpgrade::Everest, &declared, payer, &contracts);
         assert!(billed.success, "the estimate plus signature slack must be a sufficient limit");
-        assert_eq!(billed.gas_used, declared.tx().gas_limit + intrinsic_of(&declared).payer_floor);
+        let payer_floor = intrinsic_of(&declared).payer_floor;
+        assert_eq!(billed.gas_used, declared.tx().gas_limit + payer_floor);
+        // The published metered gas is what the transaction would have been billed
+        // pre-feature, payer authentication included, and `payer_auth_gas` is the
+        // reserved payer authentication the bill adds on top of the declared limit.
+        let metered = metered_call(
+            &mut settlement_evm(BaseUpgrade::Everest, payer, &contracts),
+            &declared,
+            sender,
+        );
+        assert!(metered.is_success());
+        assert!(metered.tx_gas_used() < billed.gas_used, "the fixture must leave gas unused");
+        assert_eq!(
+            billed.metered,
+            MeteredGas { gas_used: metered.tx_gas_used(), payer_auth_gas: Some(payer_floor) }
+        );
         assert_eq!(
             billed.paid,
             U256::from(effective) * U256::from(billed.gas_used)

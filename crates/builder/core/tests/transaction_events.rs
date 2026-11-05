@@ -10,12 +10,19 @@ use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
 use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
-    test_utils::{ChainDriverExt, LocalInstanceBuilder, ONE_ETH, get_available_port},
+    test_utils::{
+        ChainDriverExt, LocalInstanceBuilder, ONE_ETH, TransactionBuilderExt,
+        chain_spec_with_upgrade, default_node_config, get_available_port,
+        node_config_with_chain_spec,
+    },
 };
+use base_common_evm::BaseUpgrade;
+use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
     TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
 };
 use base_observability_events::{TransactionEventCapture, TransactionEventType};
+use reth_node_builder::NodeConfig;
 
 fn validity_instance() -> LocalInstanceBuilder {
     LocalInstanceBuilder::new(BuilderConfig::for_tests()).install_ext::<BuilderApiExtension>(
@@ -332,4 +339,78 @@ async fn expired_flashblock_predicate_releases_same_nonce_before_block_seals() -
     );
     assert!(!listener.contains_transaction(&original_hash));
     listener.stop().await
+}
+
+/// Metered gas of a plain value transfer.
+const TRANSFER_GAS: u64 = 21_000;
+/// A transfer declaring far more gas than it meters.
+const OVER_PROVISIONED_TRANSFER_GAS_LIMIT: u64 = 100_000;
+
+/// The `gas_used` and `metered_gas_used` of the `BUILDER_ACCEPTED` event for an
+/// over-provisioned transfer included by a builder running `node_config`, and whether the
+/// event carried `payer_auth_gas`.
+async fn accepted_transfer_gas(
+    node_config: NodeConfig<BaseChainSpec>,
+) -> eyre::Result<(u64, u64, bool)> {
+    let capture = TransactionEventCapture::install();
+    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests())
+        .with_node_config(node_config)
+        .build()
+        .await?;
+    let driver = instance.driver().await?;
+
+    let tx = driver
+        .create_transaction()
+        .random_valid_transfer()
+        .with_gas_limit(OVER_PROVISIONED_TRANSFER_GAS_LIMIT)
+        .send()
+        .await?;
+    let tx_hash = *tx.tx_hash();
+    let block = driver.build_new_block_with_current_timestamp(None).await?;
+    assert!(block.transactions.hashes().any(|hash| hash == tx_hash), "transfer must be included");
+
+    let events = capture.events();
+    let accepted = events
+        .iter()
+        .find(|event| {
+            event.tx_hash == Some(tx_hash)
+                && event.event_type == TransactionEventType::BuilderAccepted
+        })
+        .expect("an included transaction emits BUILDER_ACCEPTED");
+    let gas_field =
+        |name: &str| accepted.data[name].as_u64().unwrap_or_else(|| panic!("{name} must be a u64"));
+    Ok((
+        gas_field("gas_used"),
+        gas_field("metered_gas_used"),
+        accepted.data.contains_key("payer_auth_gas"),
+    ))
+}
+
+/// Before gas-limit billing the accepted event's billed and metered gas are the same metered
+/// figure, giving the data team a continuous `metered_gas_used` column across the activation.
+#[tokio::test]
+async fn builder_accepted_reports_metered_gas_equal_to_billed_gas_before_gas_limit_billing()
+-> eyre::Result<()> {
+    let (gas_used, metered_gas_used, has_payer_auth) =
+        accepted_transfer_gas(default_node_config()).await?;
+    assert_eq!(gas_used, TRANSFER_GAS);
+    assert_eq!(metered_gas_used, TRANSFER_GAS);
+    assert!(!has_payer_auth, "only EIP-8130 transactions report payer_auth_gas");
+    Ok(())
+}
+
+/// Under gas-limit billing (`BaseFeature::GasLimitBilling`, enabled by Everest) the accepted
+/// event bills the declared limit as `gas_used` while `metered_gas_used` keeps the gas the
+/// transfer consumed, so one row relates limit, billed and metered gas.
+#[tokio::test]
+async fn builder_accepted_reports_metered_gas_below_billed_gas_under_gas_limit_billing()
+-> eyre::Result<()> {
+    let (gas_used, metered_gas_used, has_payer_auth) = accepted_transfer_gas(
+        node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest)),
+    )
+    .await?;
+    assert_eq!(gas_used, OVER_PROVISIONED_TRANSFER_GAS_LIMIT);
+    assert_eq!(metered_gas_used, TRANSFER_GAS);
+    assert!(!has_payer_auth, "only EIP-8130 transactions report payer_auth_gas");
+    Ok(())
 }
