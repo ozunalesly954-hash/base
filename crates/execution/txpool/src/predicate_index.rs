@@ -1,12 +1,13 @@
 //! Validity-predicate evaluation and indexing by the state location that blocks a transaction.
 
 use core::ops::Bound::{Excluded, Included};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use alloy_primitives::{
     Address, TxHash, U256,
     map::{B256Map, B256Set, HashMap, U256Map},
 };
+use reth_execution_types::BlockExecutionOutput;
 use revm::{
     Database,
     database::{BundleState, TransitionState},
@@ -475,6 +476,34 @@ impl AccountTransition {
             .map(|(slot, ..)| ValidityPredicateKey::Storage(self.address, *slot));
         Some(nonce.into_iter().chain(balance).chain(slots))
     }
+}
+
+/// A sealed block's state changes behind shared ownership, so the pool can convert them after
+/// the builder has moved on instead of on the build path.
+pub trait SealedBlockState: fmt::Debug + Send + Sync + 'static {
+    /// The block's changes relative to its parent state.
+    fn bundle(&self) -> &BundleState;
+}
+
+impl SealedBlockState for BundleState {
+    fn bundle(&self) -> &BundleState {
+        self
+    }
+}
+
+impl<R: fmt::Debug + Send + Sync + 'static> SealedBlockState for BlockExecutionOutput<R> {
+    fn bundle(&self) -> &BundleState {
+        &self.state
+    }
+}
+
+/// State a block builder reports to the pool.
+#[derive(Debug, Clone)]
+pub enum BuilderReport<'a> {
+    /// Writes applied before transaction selection, such as system calls and deposits.
+    PreSelection(&'a TransitionState),
+    /// The state of a sealed block.
+    Sealed(Arc<dyn SealedBlockState>),
 }
 
 /// State a block builder wrote, in the form the builder holds it.

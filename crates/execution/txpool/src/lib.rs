@@ -53,8 +53,9 @@ mod predicate_index;
 #[cfg(test)]
 pub use predicate_index::test_utils;
 pub use predicate_index::{
-    AccountChange, AccountTransition, BuiltState, DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
-    ParkedPredicateIndex, StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
+    AccountChange, AccountTransition, BuilderReport, BuiltState,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkedPredicateIndex, SealedBlockState,
+    StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
 };
 
 mod dormancy;

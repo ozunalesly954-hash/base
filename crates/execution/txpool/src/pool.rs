@@ -41,9 +41,9 @@ use tokio::{
 use tracing::debug;
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, BuiltState,
-    DormancyClassification, FlashblockExpiry, GuardLimits, GuardMetrics, InvalidationCause,
-    InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
+    AccountTransition, Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold,
+    BuilderReport, BuiltState, DormancyClassification, FlashblockExpiry, GuardLimits, GuardMetrics,
+    InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
     ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
     StateDiffInvalidation, ValidityDormancyMode, ValidityPoolLimits, ValidityPoolMetrics,
     best::{BridgedDescendants, MergeBestTransactions},
@@ -190,6 +190,10 @@ pub struct BaseTransactionPool<
     /// Builder reports waiting to reach the validity pool. A separate lock, so
     /// builders never wait on the validity pool to report.
     dormancy_reports: Arc<Mutex<PendingDormancyReports>>,
+    /// Held from taking queued sealed-block reports until they are applied, so
+    /// a snapshot or install waits for a report a background apply is
+    /// converting. Taken before the validity pool lock.
+    dormancy_apply_lock: Arc<Mutex<()>>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -227,6 +231,7 @@ where
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             dormancy: self.dormancy,
             dormancy_reports: Arc::clone(&self.dormancy_reports),
+            dormancy_apply_lock: Arc::clone(&self.dormancy_apply_lock),
         }
     }
 }
@@ -277,6 +282,7 @@ where
             protocol_admission_lock: Arc::new(Mutex::new(())),
             dormancy: ValidityDormancyMode::Off,
             dormancy_reports: Arc::default(),
+            dormancy_apply_lock: Arc::default(),
         }
     }
 
@@ -489,20 +495,41 @@ where
         self.dormancy == ValidityDormancyMode::Enforce
     }
 
-    /// Applies builder state reports that have not reached the validity pool
-    /// yet. Callers about to decide on parking call this first, so a deferred
-    /// report is never overtaken by a classification it should fence.
-    fn apply_pending_built_state(&self, validity: &mut TwoDNoncePool<T>) {
+    /// Takes and converts the queued sealed-block reports. Callers hold
+    /// `dormancy_apply_lock` until they have applied the result.
+    fn take_sealed_reports(&self) -> Vec<(u64, Vec<AccountTransition>)> {
         let reports = self.dormancy_reports.lock().take_built();
-        for (block, accounts) in reports {
-            validity.wake_for_builder(block, &accounts);
-        }
+        reports
+            .into_iter()
+            .map(|(block, state)| (block, BuiltState::Bundle(state.bundle()).accounts()))
+            .collect()
     }
 
-    /// Applies every pending builder state report to the validity pool.
-    pub fn apply_pending_dormancy_reports(&self) {
+    /// Applies queued sealed-block reports, then runs `then` under the same
+    /// validity pool lock. Everything that wakes or parks goes through here,
+    /// so a deferred report is never overtaken by a decision it should affect.
+    fn with_reports_applied<R>(&self, then: impl FnOnce(&mut TwoDNoncePool<T>) -> R) -> R {
+        let _applying = self.dormancy_apply_lock.lock();
+        let reports = self.take_sealed_reports();
         let mut validity = self.validity.pool.write();
-        self.apply_pending_built_state(&mut validity);
+        for (block, accounts) in &reports {
+            validity.wake_for_builder(*block, accounts);
+        }
+        then(&mut validity)
+    }
+
+    /// Applies every queued sealed-block report to the validity pool, waiting
+    /// for one a background apply is converting.
+    pub fn apply_pending_dormancy_reports(&self) {
+        let _applying = self.dormancy_apply_lock.lock();
+        let reports = self.take_sealed_reports();
+        if reports.is_empty() {
+            return;
+        }
+        let mut validity = self.validity.pool.write();
+        for (block, accounts) in &reports {
+            validity.wake_for_builder(*block, accounts);
+        }
         ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
     }
 
@@ -510,9 +537,8 @@ where
     /// whose changes `bundle` holds, may satisfy.
     fn wake_dormant_for_canonical(&self, head: u64, bundle: &BundleState) {
         let accounts = BuiltState::Bundle(bundle).accounts();
-        let mut validity = self.validity.pool.write();
-        self.apply_pending_built_state(&mut validity);
-        let woken = validity.wake_for_canonical(head, &accounts);
+        let woken =
+            self.with_reports_applied(|validity| validity.wake_for_canonical(head, &accounts));
         ValidityPoolMetrics::dormant_wakes().record(woken as f64);
     }
 
@@ -539,10 +565,10 @@ where
         };
         let candidates = classify(batch.candidates);
         let canary = classify(batch.canary);
-        let mut validity = self.validity.pool.write();
-        self.apply_pending_built_state(&mut validity);
-        let false_dormant = validity.install_dormancy(candidates, canary);
-        ValidityPoolMetrics::record_dormancy(validity.dormant_len(), false_dormant);
+        self.with_reports_applied(|validity| {
+            let false_dormant = validity.install_dormancy(candidates, canary);
+            ValidityPoolMetrics::record_dormancy(validity.dormant_len(), false_dormant);
+        });
     }
 
     /// Wakes every dormant validity transaction, for a feed position the pool
@@ -1721,9 +1747,9 @@ where
     ) -> MergeBestTransactions<T, O> {
         let base_fee = attributes.basefee;
         // A sealed block's report must reach the validity pool before the next
-        // block's snapshot. One still queued is applied here; one a background
-        // apply has taken holds the validity write lock until it is applied.
-        if self.dormancy_enforced() && self.dormancy_reports.lock().has_built() {
+        // block's snapshot, whether it is still queued or a background apply
+        // is converting it.
+        if self.dormancy_enforced() {
             self.apply_pending_dormancy_reports();
         }
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
@@ -2609,26 +2635,31 @@ where
         )
     }
 
-    /// Pre-selection writes are applied at once so this block's selection sees
-    /// what they wake. A sealed block's report is queued and applied on a
-    /// blocking thread, never taking the validity pool lock on the build path;
-    /// classification and canonical maintenance apply queued reports first.
-    fn report_built_state(&self, block_number: u64, state: BuiltState<'_>) {
+    /// Pre-selection writes are applied at once, after any queued sealed-block
+    /// report, so this block's selection sees what they wake. A sealed block's
+    /// state is queued as a shared handle and converted and applied on a
+    /// blocking thread, so the build path neither walks it nor takes the
+    /// validity pool lock; snapshots, installs and canonical maintenance apply
+    /// queued reports first.
+    fn report_built_state(&self, block_number: u64, report: BuilderReport<'_>) {
         if !self.dormancy_enforced() {
             return;
         }
-        let accounts = state.accounts();
-        if let BuiltState::Transitions(_) = state {
-            let mut validity = self.validity.pool.write();
-            self.apply_pending_built_state(&mut validity);
-            validity.wake_for_builder(block_number, &accounts);
-            ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
-            return;
-        }
-        self.dormancy_reports.lock().push_built(block_number, accounts);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let pool = self.clone();
-            runtime.spawn_blocking(move || pool.apply_pending_dormancy_reports());
+        match report {
+            BuilderReport::PreSelection(transitions) => {
+                let accounts = BuiltState::Transitions(transitions).accounts();
+                self.with_reports_applied(|validity| {
+                    validity.wake_for_builder(block_number, &accounts);
+                    ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
+                });
+            }
+            BuilderReport::Sealed(state) => {
+                self.dormancy_reports.lock().push_built(block_number, state);
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let pool = self.clone();
+                    runtime.spawn_blocking(move || pool.apply_pending_dormancy_reports());
+                }
+            }
         }
     }
 
@@ -7467,7 +7498,7 @@ mod tests {
             assert!(!in_best(&pool, root));
 
             // Block 2 is built and sealed, but canonical maintenance still sits at block 1.
-            pool.report_built_state(3, BuiltState::Transitions(&TransitionState::default()));
+            pool.report_built_state(3, BuilderReport::PreSelection(&TransitionState::default()));
             assert!(in_best(&pool, root), "block 3 is being built");
 
             pool.advance_dormancy(1, &empty_block());
@@ -7553,7 +7584,7 @@ mod tests {
             assert!(!in_best(&pool, root));
 
             let built = slot_change(0, 1);
-            pool.report_built_state(2, BuiltState::Bundle(&built));
+            pool.report_built_state(2, BuilderReport::Sealed(Arc::new(built)));
             pool.apply_pending_dormancy_reports();
             assert!(in_best(&pool, root), "the builder's block 2 satisfies it");
 
@@ -7648,7 +7679,7 @@ mod tests {
             let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
 
             pool.classify_dormancy(&mut RacingDatabase::new(|| {
-                pool.report_built_state(2, BuiltState::Bundle(&report));
+                pool.report_built_state(2, BuilderReport::Sealed(Arc::new(report)));
             }));
 
             assert_eq!(in_best(&pool, root), stays_ready);
@@ -7688,7 +7719,9 @@ mod tests {
             // apply had not run yet when the next canonical notification lands.
             let built = slot_change(0, 1);
             std::thread::scope(|scope| {
-                scope.spawn(|| pool.report_built_state(2, BuiltState::Bundle(&built)));
+                scope.spawn(|| {
+                    pool.report_built_state(2, BuilderReport::Sealed(Arc::new(built.clone())))
+                });
             });
             pool.advance_dormancy(1, &empty_block());
 
@@ -7706,10 +7739,67 @@ mod tests {
             // Outside a runtime no background apply runs for the report.
             let built = slot_change(0, 1);
             std::thread::scope(|scope| {
-                scope.spawn(|| pool.report_built_state(2, BuiltState::Bundle(&built)));
+                scope.spawn(|| {
+                    pool.report_built_state(2, BuilderReport::Sealed(Arc::new(built.clone())))
+                });
             });
 
             assert!(in_best(&pool, root), "block 3's snapshot sees block 2's report");
+        }
+
+        /// A sealed block's state that runs `on_convert` the first time the
+        /// pool reads it, which happens while its report is being converted.
+        struct ConvertHookedState {
+            bundle: BundleState,
+            on_convert: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl fmt::Debug for ConvertHookedState {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.debug_struct("ConvertHookedState").finish_non_exhaustive()
+            }
+        }
+
+        impl crate::SealedBlockState for ConvertHookedState {
+            fn bundle(&self) -> &BundleState {
+                if let Some(on_convert) = self.on_convert.lock().take() {
+                    on_convert();
+                }
+                &self.bundle
+            }
+        }
+
+        #[tokio::test]
+        async fn a_snapshot_waits_for_a_sealed_block_report_being_converted() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            // While the report is converted, another thread takes a snapshot.
+            let (snapshot_sender, snapshots) = std::sync::mpsc::channel();
+            let (early_sender, early) = std::sync::mpsc::channel();
+            let snapshot_pool = pool.clone();
+            let state = ConvertHookedState {
+                bundle: slot_change(0, 1),
+                on_convert: parking_lot::Mutex::new(Some(Box::new(move || {
+                    std::thread::spawn(move || {
+                        snapshot_sender.send(in_best(&snapshot_pool, root)).unwrap();
+                    });
+                    let early = snapshots.recv_timeout(Duration::from_millis(200)).ok();
+                    early_sender.send((early, snapshots)).unwrap();
+                }))),
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| pool.report_built_state(2, BuilderReport::Sealed(Arc::new(state))));
+            });
+
+            pool.apply_pending_dormancy_reports();
+
+            let (early, snapshots) = early.recv().unwrap();
+            assert_eq!(early, None, "the snapshot waited for the conversion");
+            assert!(snapshots.recv().unwrap(), "and then saw block 2's report");
         }
 
         #[tokio::test]

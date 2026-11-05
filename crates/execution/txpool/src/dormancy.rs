@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     str::FromStr,
+    sync::Arc,
 };
 
 use alloy_primitives::{
@@ -14,9 +15,9 @@ use alloy_primitives::{
 use revm::Database;
 
 use crate::{
-    AccountTransition, ParkedPredicateIndex, PredicateContext, ValidityConditions,
-    ValidityOperator, ValidityPredicate, ValidityPredicateEvaluation, ValidityPredicateKey,
-    two_d_nonce_pool::LaneId,
+    AccountTransition, ParkedPredicateIndex, PredicateContext, SealedBlockState,
+    ValidityConditions, ValidityOperator, ValidityPredicate, ValidityPredicateEvaluation,
+    ValidityPredicateKey, two_d_nonce_pool::LaneId,
 };
 
 /// Most state locations builder reports fence before parking stops altogether until the
@@ -126,13 +127,13 @@ impl DormancyClassification {
 /// Builder reports waiting to be applied to the validity pool off the build path.
 #[derive(Debug, Default)]
 pub(crate) struct PendingDormancyReports {
-    built: Vec<(u64, Vec<AccountTransition>)>,
+    built: Vec<(u64, Arc<dyn SealedBlockState>)>,
     unsatisfied: Vec<TxHash>,
 }
 
 impl PendingDormancyReports {
-    pub(crate) fn push_built(&mut self, block: u64, accounts: Vec<AccountTransition>) {
-        self.built.push((block, accounts));
+    pub(crate) fn push_built(&mut self, block: u64, state: Arc<dyn SealedBlockState>) {
+        self.built.push((block, state));
     }
 
     pub(crate) fn push_unsatisfied(&mut self, hashes: impl IntoIterator<Item = TxHash>) {
@@ -140,11 +141,7 @@ impl PendingDormancyReports {
         self.unsatisfied.extend(hashes.into_iter().take(room));
     }
 
-    pub(crate) const fn has_built(&self) -> bool {
-        !self.built.is_empty()
-    }
-
-    pub(crate) fn take_built(&mut self) -> Vec<(u64, Vec<AccountTransition>)> {
+    pub(crate) fn take_built(&mut self) -> Vec<(u64, Arc<dyn SealedBlockState>)> {
         std::mem::take(&mut self.built)
     }
 

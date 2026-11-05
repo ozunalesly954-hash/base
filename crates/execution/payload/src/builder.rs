@@ -18,7 +18,7 @@ use base_common_consensus::{BaseTransaction, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_execution_eip8130::IntrinsicGas;
 use base_execution_txpool::{
-    BasePooledTx, BuiltState, GuardMetrics, ParkableTransactionPool, PredicateContext,
+    BasePooledTx, BuilderReport, GuardMetrics, ParkableTransactionPool, PredicateContext,
     estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
@@ -207,7 +207,7 @@ where
         + Send
         + Sync
         + 'a,
-        report_state: impl Fn(u64, BuiltState<'_>) + 'a,
+        report_state: impl Fn(u64, BuilderReport<'_>) + 'a,
         report_unsatisfied: Option<Box<dyn FnOnce(Vec<TxHash>) + 'a>>,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
@@ -416,7 +416,7 @@ pub struct Builder<'a, Txs> {
     /// Reports state the build wrote to the pool, waking dormant validity transactions it may
     /// satisfy.
     #[debug(skip)]
-    report_state: Box<dyn Fn(u64, BuiltState<'_>) + 'a>,
+    report_state: Box<dyn Fn(u64, BuilderReport<'_>) + 'a>,
     /// Reports the validity transactions selection found unsatisfied to the pool, when it wants them.
     #[debug(skip)]
     report_unsatisfied: Option<Box<dyn FnOnce(Vec<TxHash>) + 'a>>,
@@ -448,7 +448,7 @@ impl<'a, Txs> Builder<'a, Txs> {
 
     /// Sets the callback that reports state the build wrote, before selection and once sealed,
     /// so the pool can wake dormant validity transactions.
-    pub fn with_state_reports(mut self, report: impl Fn(u64, BuiltState<'_>) + 'a) -> Self {
+    pub fn with_state_reports(mut self, report: impl Fn(u64, BuilderReport<'_>) + 'a) -> Self {
         self.report_state = Box::new(report);
         self
     }
@@ -555,7 +555,7 @@ impl<Txs> Builder<'_, Txs> {
             if let Some(transitions) = builder.evm_mut().db_mut().transition_state.as_ref() {
                 report_state(
                     ctx.parent().number().saturating_add(1),
-                    BuiltState::Transitions(transitions),
+                    BuilderReport::PreSelection(transitions),
                 );
             }
             // Only an enforcing build hands the pool iterator a hold; a shadow build evaluates
@@ -648,16 +648,16 @@ impl<Txs> Builder<'_, Txs> {
             store.put(resting, sealed_block.hash());
         }
 
-        let execution_outcome =
-            BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+        let execution_output =
+            Arc::new(BlockExecutionOutput { state: db.take_bundle(), result: execution_result });
         if !ctx.attributes().no_tx_pool() {
-            report_state(block_num, BuiltState::Bundle(&execution_outcome.state));
+            report_state(block_num, BuilderReport::Sealed(Arc::clone(&execution_output) as _));
         }
 
         // create the executed block data
         let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block),
-            execution_output: Arc::new(execution_outcome),
+            execution_output,
             hashed_state: Arc::new(hashed_state),
             trie_updates: Arc::new(trie_updates),
         };
@@ -1808,8 +1808,8 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BasePooledTransaction, BestTransactionsHold, BuiltState, ValidityOperator,
-        ValidityPredicate,
+        AccountTransition, BasePooledTransaction, BestTransactionsHold, BuilderReport, BuiltState,
+        ValidityOperator, ValidityPredicate,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -3164,14 +3164,22 @@ mod tests {
             TestParkableTransactions::recording(vec![tx], Arc::new(Mutex::new(Vec::new())));
         let reports = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&reports);
+        let advances_nonce = move |accounts: &[AccountTransition]| {
+            accounts.iter().any(|account| {
+                account.address == sender && account.change.new_nonce > account.change.old_nonce
+            })
+        };
 
         Builder::new(|_, _| transactions)
-            .with_state_reports(move |number, state| {
-                let sealed = matches!(state, BuiltState::Bundle(_));
-                let sender_nonce_advanced = state.accounts().iter().any(|account| {
-                    account.address == sender && account.change.new_nonce > account.change.old_nonce
-                });
-                recorded.lock().unwrap().push((number, sealed, sender_nonce_advanced));
+            .with_state_reports(move |number, report| {
+                let sealed = match report {
+                    BuilderReport::PreSelection(transitions) => {
+                        assert!(!advances_nonce(&BuiltState::Transitions(transitions).accounts()));
+                        None
+                    }
+                    BuilderReport::Sealed(state) => Some(state),
+                };
+                recorded.lock().unwrap().push((number, sealed));
             })
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
@@ -3181,7 +3189,13 @@ mod tests {
             )
             .expect("payload must build");
 
-        assert_eq!(*reports.lock().unwrap(), vec![(block, false, false), (block, true, true)]);
+        // The sealed state is a shared handle the pool can still read after the build returned.
+        let reports = std::mem::take(&mut *reports.lock().unwrap());
+        let [(pre_selection, None), (sealed_block, Some(sealed))] = reports.as_slice() else {
+            panic!("expected a pre-selection then a sealed report, got {reports:?}")
+        };
+        assert_eq!((*pre_selection, *sealed_block), (block, block));
+        assert!(advances_nonce(&BuiltState::Bundle(sealed.bundle()).accounts()));
     }
 
     #[test]

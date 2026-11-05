@@ -123,7 +123,7 @@ where
     /// Reports state a block builder wrote for block `block_number` so the pool can wake dormant
     /// validity transactions it may satisfy before the canonical chain shows it. Reports only
     /// wake; they never make a transaction dormant. The default ignores them.
-    fn report_built_state(&self, _block_number: u64, _state: crate::BuiltState<'_>) {}
+    fn report_built_state(&self, _block_number: u64, _report: crate::BuilderReport<'_>) {}
 
     /// Whether builds should collect the validity transactions they find unsatisfied for
     /// [`Self::report_unsatisfied`]. The default declines.
