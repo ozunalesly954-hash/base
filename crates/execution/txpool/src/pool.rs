@@ -526,13 +526,14 @@ where
         };
         let mut classify = |transactions: Vec<Arc<ValidPoolTransaction<T>>>| {
             transactions
-                .iter()
+                .into_iter()
                 .map(|transaction| {
-                    let conditions = transaction.transaction.validity_conditions();
-                    (
-                        *transaction.hash(),
-                        DormancyClassification::of(conditions, db, &batch.context),
-                    )
+                    let classification = DormancyClassification::of(
+                        transaction.transaction.validity_conditions(),
+                        db,
+                        &batch.context,
+                    );
+                    (transaction, classification)
                 })
                 .collect::<Vec<_>>()
         };
@@ -7567,15 +7568,20 @@ mod tests {
             assert!(roots.iter().all(|root| in_best(&pool, *root)));
         }
 
-        /// Reads every slot as zero and, on the first storage read, lets a
-        /// builder report of `report` land mid-classification.
-        struct RacingDatabase<'a> {
-            pool: &'a IntegrationPool,
-            report: BundleState,
-            raced: bool,
+        /// Reads every account as absent and every slot as zero, and runs
+        /// `race` on the first storage read, so pool changes land while a
+        /// batch is being classified.
+        struct RacingDatabase<F> {
+            race: Option<F>,
         }
 
-        impl revm::Database for RacingDatabase<'_> {
+        impl<F: FnOnce()> RacingDatabase<F> {
+            const fn new(race: F) -> Self {
+                Self { race: Some(race) }
+            }
+        }
+
+        impl<F: FnOnce()> revm::Database for RacingDatabase<F> {
             type Error = Infallible;
 
             fn basic(&mut self, _: Address) -> Result<Option<AccountInfo>, Self::Error> {
@@ -7587,9 +7593,8 @@ mod tests {
             }
 
             fn storage(&mut self, _: Address, _: U256) -> Result<U256, Self::Error> {
-                if !self.raced {
-                    self.raced = true;
-                    self.pool.report_built_state(2, BuiltState::Bundle(&self.report));
+                if let Some(race) = self.race.take() {
+                    race();
                 }
                 Ok(U256::ZERO)
             }
@@ -7614,9 +7619,33 @@ mod tests {
             pool.advance_dormancy(1, &empty_block());
             let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
 
-            pool.classify_dormancy(&mut RacingDatabase { pool: &pool, report, raced: false });
+            pool.classify_dormancy(&mut RacingDatabase::new(|| {
+                pool.report_built_state(2, BuiltState::Bundle(&report));
+            }));
 
             assert_eq!(in_best(&pool, root), stays_ready);
+        }
+
+        /// The same envelope removed and readmitted with other predicates
+        /// while it is classified is a different pooled transaction, and the
+        /// stale classification must not park it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn classification_of_a_readmitted_envelope_is_not_installed() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            pool.advance_dormancy(1, &empty_block());
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+
+            pool.classify_dormancy(&mut RacingDatabase::new(|| {
+                pool.remove_transactions(vec![root]);
+                let readmitted = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(add(&pool, with_predicates(signed_1559(&signer, 0), [])))
+                });
+                assert_eq!(readmitted, root, "validity predicates are not part of the hash");
+            }));
+
+            assert!(in_best(&pool, root), "the readmission's predicates hold");
         }
 
         #[tokio::test]

@@ -1445,30 +1445,44 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Installs a batch's classifications, deciding per transaction against
-    /// the pool as it is now: a candidate is parked only while it is still a
-    /// ready dormancy candidate and builder reports have not fenced its
-    /// blocker. Canary transactions still dormant and found runnable are
-    /// woken; returns how many.
+    /// the pool as it is now: a candidate is parked only while the very
+    /// transaction classified is still pooled as a ready dormancy candidate
+    /// and builder reports have not fenced its blocker. Canary transactions
+    /// still pooled, still dormant and found runnable are woken; returns how
+    /// many.
+    ///
+    /// A hash alone does not identify what was classified: validity
+    /// predicates are not part of it, so an envelope removed and readmitted
+    /// with other predicates during classification has the same hash.
     ///
     /// Canonical wakes run on the same task as classification, so they never
     /// land between taking and installing a batch; builder reports that do
     /// are caught by the fence.
     pub(crate) fn install_dormancy(
         &mut self,
-        candidates: Vec<(TxHash, DormancyClassification)>,
-        canary: Vec<(TxHash, DormancyClassification)>,
+        candidates: Vec<(Arc<ValidPoolTransaction<T>>, DormancyClassification)>,
+        canary: Vec<(Arc<ValidPoolTransaction<T>>, DormancyClassification)>,
     ) -> usize {
-        for (hash, classification) in candidates {
-            if let DormancyClassification::Dormant { predicate, release_block } = classification {
-                self.park(hash, predicate, release_block);
+        for (transaction, classification) in candidates {
+            if let DormancyClassification::Dormant { predicate, release_block } = classification
+                && self.is_pooled(&transaction)
+            {
+                self.park(*transaction.hash(), predicate, release_block);
             }
         }
         canary
             .into_iter()
-            .filter(|(hash, classification)| {
-                *classification == DormancyClassification::Matched && self.wake(*hash)
+            .filter(|(transaction, classification)| {
+                *classification == DormancyClassification::Matched
+                    && self.is_pooled(transaction)
+                    && self.wake(*transaction.hash())
             })
             .count()
+    }
+
+    /// Whether `transaction` itself, not just its hash, is pooled.
+    fn is_pooled(&self, transaction: &Arc<ValidPoolTransaction<T>>) -> bool {
+        self.hashes.get(transaction.hash()).is_some_and(|pooled| Arc::ptr_eq(pooled, transaction))
     }
 
     /// Records canonical block `head`, whose changes `accounts` lists, and
