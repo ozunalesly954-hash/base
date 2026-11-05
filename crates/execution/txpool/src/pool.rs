@@ -2663,7 +2663,7 @@ where
         }
     }
 
-    fn collects_unsatisfied(&self) -> bool {
+    fn wants_builder_reports(&self) -> bool {
         self.dormancy_enforced()
     }
 

@@ -125,9 +125,10 @@ where
     /// wake; they never make a transaction dormant. The default ignores them.
     fn report_built_state(&self, _block_number: u64, _report: crate::BuilderReport<'_>) {}
 
-    /// Whether builds should collect the validity transactions they find unsatisfied for
-    /// [`Self::report_unsatisfied`]. The default declines.
-    fn collects_unsatisfied(&self) -> bool {
+    /// Whether builds should call [`Self::report_built_state`] and collect the validity
+    /// transactions they find unsatisfied for [`Self::report_unsatisfied`]. Builds skip both, and
+    /// the work behind them, when it is `false`. The default declines.
+    fn wants_builder_reports(&self) -> bool {
         false
     }
 

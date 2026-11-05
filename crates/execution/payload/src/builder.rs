@@ -207,7 +207,7 @@ where
         + Send
         + Sync
         + 'a,
-        report_state: impl Fn(u64, BuilderReport<'_>) + 'a,
+        report_state: Option<Box<BuilderReportFn<'a>>>,
         report_unsatisfied: Option<Box<dyn FnOnce(Vec<TxHash>) + 'a>>,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
@@ -240,8 +240,10 @@ where
             .with_permanent_eviction(move |hashes| {
                 let _ = pool.remove_transactions(hashes);
             })
-            .with_resting_predicates(self.resting_predicates.clone())
-            .with_state_reports(report_state);
+            .with_resting_predicates(self.resting_predicates.clone());
+        if let Some(report) = report_state {
+            builder = builder.with_state_reports(report);
+        }
         if let Some(report) = report_unsatisfied {
             builder = builder.with_unsatisfied_reports(report);
         }
@@ -331,8 +333,12 @@ where
                     ),
                 )
             },
-            |block_number, state| self.pool.report_built_state(block_number, state),
-            self.pool.collects_unsatisfied().then(|| {
+            self.pool.wants_builder_reports().then(|| {
+                Box::new(|block_number, report: BuilderReport<'_>| {
+                    self.pool.report_built_state(block_number, report);
+                }) as Box<BuilderReportFn<'_>>
+            }),
+            self.pool.wants_builder_reports().then(|| {
                 Box::new(|hashes| self.pool.report_unsatisfied(hashes))
                     as Box<dyn FnOnce(Vec<TxHash>) + '_>
             }),
@@ -367,7 +373,7 @@ where
             |_, _| {
                 NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
             },
-            |_, _| {},
+            None,
             None,
         )?
         .into_payload()
@@ -382,6 +388,9 @@ fn job_interrupt(cancel: &Arc<CancelOnDrop>) -> HoldInterrupt {
     let cancel = Arc::downgrade(cancel);
     Arc::new(move || cancel.upgrade().is_none_or(|cancel| cancel.is_interrupted()))
 }
+
+/// Reports the state a build wrote, before selection and once sealed, to the pool.
+pub type BuilderReportFn<'a> = dyn Fn(u64, BuilderReport<'_>) + 'a;
 
 /// Creates the candidate iterator of one build from the fee attributes and, for an enforcing
 /// build, the resting set whose hold the iterator parks members with.
@@ -416,7 +425,7 @@ pub struct Builder<'a, Txs> {
     /// Reports state the build wrote to the pool, waking dormant validity transactions it may
     /// satisfy.
     #[debug(skip)]
-    report_state: Box<dyn Fn(u64, BuilderReport<'_>) + 'a>,
+    report_state: Option<Box<BuilderReportFn<'a>>>,
     /// Reports the validity transactions selection found unsatisfied to the pool, when it wants them.
     #[debug(skip)]
     report_unsatisfied: Option<Box<dyn FnOnce(Vec<TxHash>) + 'a>>,
@@ -434,7 +443,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             best: Box::new(best),
             evict_permanently_rejected: Box::new(|_| {}),
             resting_predicates: None,
-            report_state: Box::new(|_, _| {}),
+            report_state: None,
             report_unsatisfied: None,
         }
     }
@@ -449,7 +458,7 @@ impl<'a, Txs> Builder<'a, Txs> {
     /// Sets the callback that reports state the build wrote, before selection and once sealed,
     /// so the pool can wake dormant validity transactions.
     pub fn with_state_reports(mut self, report: impl Fn(u64, BuilderReport<'_>) + 'a) -> Self {
-        self.report_state = Box::new(report);
+        self.report_state = Some(Box::new(report));
         self
     }
 
@@ -552,7 +561,9 @@ impl<Txs> Builder<'_, Txs> {
                     SharedRestingPredicates::new(resting)
                         .with_interrupt(job_interrupt(&cancel_watch))
                 });
-            if let Some(transitions) = builder.evm_mut().db_mut().transition_state.as_ref() {
+            if let (Some(report_state), Some(transitions)) =
+                (&report_state, builder.evm_mut().db_mut().transition_state.as_ref())
+            {
                 report_state(
                     ctx.parent().number().saturating_add(1),
                     BuilderReport::PreSelection(transitions),
@@ -650,7 +661,8 @@ impl<Txs> Builder<'_, Txs> {
 
         let execution_output =
             Arc::new(BlockExecutionOutput { state: db.take_bundle(), result: execution_result });
-        if !ctx.attributes().no_tx_pool() {
+        if let Some(report_state) = report_state.as_ref().filter(|_| !ctx.attributes().no_tx_pool())
+        {
             report_state(block_num, BuilderReport::Sealed(Arc::clone(&execution_output) as _));
         }
 

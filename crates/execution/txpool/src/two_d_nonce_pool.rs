@@ -521,6 +521,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Sets whether validity transactions that cannot run yet are kept out of
     /// best-transactions snapshots. Call before inserting.
     pub(crate) fn set_dormancy_mode(&mut self, mode: ValidityDormancyMode) {
+        debug_assert!(self.hashes.is_empty(), "the ready indexes start empty with the pool");
         self.dormancy = Dormancy::new(mode);
     }
 
@@ -647,22 +648,27 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let Some(lane) = self.lanes.get(&lane_id) else {
             self.ahead_of_state.remove(&lane_id);
             self.shared_lanes.remove(&lane_id);
-            self.set_lane_ready(lane_id, false);
-            if let Some(root) = self.dormancy.dormant_lane_root(&lane_id) {
-                self.dormancy.remove(root);
+            if self.dormancy.is_enforced() {
+                self.set_lane_ready(lane_id, false);
+                if let Some(root) = self.dormancy.dormant_lane_root(&lane_id) {
+                    self.dormancy.remove(root);
+                }
             }
             return;
         };
-        let root = lane.anchored_root().map(|root| *root.hash());
-        if let Some(dormant) = self.dormancy.dormant_lane_root(&lane_id)
-            && root != Some(dormant)
-        {
-            self.dormancy.remove(dormant);
-        }
-        let dormant = root.is_some_and(|root| self.dormancy.is_dormant(&root));
-        let ready = lane.pending_len > 0 && !dormant;
-        if let Some(root) = root.filter(|_| !dormant) {
-            self.dormancy.enqueue(root);
+        let mut ready = None;
+        if self.dormancy.is_enforced() {
+            let root = lane.anchored_root().map(|root| *root.hash());
+            if let Some(dormant) = self.dormancy.dormant_lane_root(&lane_id)
+                && root != Some(dormant)
+            {
+                self.dormancy.remove(dormant);
+            }
+            let dormant = root.is_some_and(|root| self.dormancy.is_dormant(&root));
+            ready = Some(lane.pending_len > 0 && !dormant);
+            if let Some(root) = root.filter(|_| !dormant) {
+                self.dormancy.enqueue(root);
+            }
         }
         if lane.next_nonce > lane.state_nonce {
             self.ahead_of_state.insert(lane_id, lane.state_nonce);
@@ -674,9 +680,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.eviction_order.insert(key);
             self.lane_candidates.insert(lane_id, key);
         }
-        self.set_lane_ready(lane_id, ready);
+        if let Some(ready) = ready {
+            self.set_lane_ready(lane_id, ready);
+        }
     }
 
+    /// Maintains the ready indexes, which only an enforcing pool keeps.
     fn set_lane_ready(&mut self, lane_id: LaneId, ready: bool) {
         if ready {
             self.ready_lanes.insert(lane_id);
@@ -908,11 +917,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 self.hashes.remove(existing.hash());
                 self.usage.remove(existing);
                 self.eviction_order.remove(&self.eviction_key(existing, true));
-                self.dormancy.remove(*existing.hash());
+                if self.dormancy.is_enforced() {
+                    self.dormancy.remove(*existing.hash());
+                }
             }
             self.nonce_free.insert(replay_id, Arc::clone(&transaction));
-            self.ready_nonce_free.insert(replay_id);
-            self.dormancy.enqueue(hash);
+            if self.dormancy.is_enforced() {
+                self.ready_nonce_free.insert(replay_id);
+                self.dormancy.enqueue(hash);
+            }
             self.usage.add(&transaction);
             self.eviction_order.insert(self.eviction_key(&transaction, true));
             self.hashes.insert(hash, Arc::clone(&transaction));
@@ -1188,7 +1201,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     pub(crate) fn mark_shared_lane(&mut self, lane_id: LaneId) {
         if self.lanes.contains_key(&lane_id) {
             self.shared_lanes.insert(lane_id);
-            if self.ready_lanes.contains(&lane_id) {
+            if self.dormancy.is_enforced() && self.ready_lanes.contains(&lane_id) {
                 self.ready_shared_lanes.insert(lane_id);
             }
         }
@@ -1197,7 +1210,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Clears the shared flag once the other store holds nothing in `lane_id`.
     pub(crate) fn unmark_shared_lane(&mut self, lane_id: &LaneId) {
         self.shared_lanes.remove(lane_id);
-        self.ready_shared_lanes.remove(lane_id);
+        if self.dormancy.is_enforced() {
+            self.ready_shared_lanes.remove(lane_id);
+        }
     }
 
     /// Whether `lane_id` is flagged as shared with another store.
@@ -1205,9 +1220,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.shared_lanes.contains(lane_id)
     }
 
-    /// The ready shared lanes, with the nonce right after their pending run.
+    /// The shared lanes a snapshot offers (every one unless dormancy is
+    /// enforced), with the nonce right after their pending run.
     pub(crate) fn shared_lanes_pending_end(&self) -> impl Iterator<Item = (LaneId, u64)> + '_ {
-        self.ready_shared_lanes.iter().filter_map(|lane_id| {
+        let lanes =
+            if self.dormancy.is_enforced() { &self.ready_shared_lanes } else { &self.shared_lanes };
+        lanes.iter().filter_map(|lane_id| {
             self.lanes.get(lane_id).and_then(NonceLane::pending_end).map(|end| (*lane_id, end))
         })
     }
@@ -1399,6 +1417,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     where
         O: TransactionOrdering<Transaction = T>,
     {
+        if !self.dormancy.is_enforced() {
+            return BestTwoDTransactions::new(
+                self.lanes.iter().map(|(id, lane)| (*id, lane)),
+                self.nonce_free.values(),
+                self.protocol_nonce_lanes,
+                ordering,
+                base_fee,
+            );
+        }
         BestTwoDTransactions::new(
             self.ready_lanes.iter().filter_map(|id| Some((*id, self.lanes.get(id)?))),
             self.ready_nonce_free.iter().filter_map(|replay_id| self.nonce_free.get(replay_id)),
@@ -1560,8 +1587,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             && let Some(replay_id) = transaction.transaction.eip8130_replay_id()
         {
             let transaction = self.nonce_free.remove(&replay_id)?;
-            self.ready_nonce_free.remove(&replay_id);
-            self.dormancy.remove(hash);
+            if self.dormancy.is_enforced() {
+                self.ready_nonce_free.remove(&replay_id);
+                self.dormancy.remove(hash);
+            }
             self.hashes.remove(&hash);
             self.usage.remove(&transaction);
             self.eviction_order.remove(&self.eviction_key(&transaction, true));
@@ -3035,6 +3064,31 @@ mod tests {
 
     fn protocol_lane_pool() -> TwoDNoncePool<BasePooledTransaction> {
         TwoDNoncePool::new(PriceBumpConfig::default()).with_protocol_nonce_lanes()
+    }
+
+    /// Off is the pool as it was before dormancy: it keeps no readiness
+    /// indexes, and its snapshot and bridging walk every lane.
+    #[test]
+    fn a_pool_without_dormancy_keeps_no_ready_indexes() {
+        let signer = signer();
+        let lane = (signer.address(), U256::ZERO);
+        let mut pool = protocol_lane_pool();
+        let root = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
+        let root_hash = *root.hash();
+        pool.insert_validated(root, 0).unwrap();
+        pool.insert_validated(
+            valid_pool_transaction(signed_nonce_free_tx(&signer, u64::MAX, 0, 1_000)),
+            0,
+        )
+        .unwrap();
+        pool.mark_shared_lane(lane);
+
+        assert!(pool.ready_lanes.is_empty() && pool.ready_shared_lanes.is_empty());
+        assert!(pool.ready_nonce_free.is_empty());
+        assert_eq!(pool.shared_lanes_pending_end().collect::<Vec<_>>(), vec![(lane, 1)]);
+        let best = pool.best_transactions(BaseOrdering::coinbase_tip(), 0).collect::<Vec<_>>();
+        assert_eq!(best.len(), 2);
+        assert!(best.iter().any(|transaction| *transaction.hash() == root_hash));
     }
 
     #[test]
