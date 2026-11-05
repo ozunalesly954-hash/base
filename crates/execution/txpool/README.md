@@ -193,7 +193,8 @@ validity lane anchored at canonical state, can be dormant. The root is the
 transaction at the lane's canonical nonce; a lane whose cursor relies on another
 store's pending run (`lanes_ahead_of_state`) is not anchored. A dormant root
 takes its whole lane out of the snapshot, together with the standard
-transactions bridged behind that lane. Other lane members are never dormant.
+transactions bridged behind that lane; bridging walks only an index of ready
+shared lanes. Other lane members are never dormant.
 Removal, replacement, eviction and expiry treat a dormant transaction like any
 other pooled transaction, and a lane whose root changes is ready again.
 
@@ -207,10 +208,11 @@ dormant when its block-number lower bound or one of its balance, nonce or
 storage predicates fails; it is indexed under that one blocking predicate.
 Flashblock-index predicates never make a transaction dormant, and a transaction
 whose block bounds have already passed is left to block expiry. Each result is
-installed against the pool as it is then: a transaction is parked only if it is
-still pooled, still a ready root or nonce-free transaction, and no builder
-report has fenced its blocker. A fenced transaction stays ready and is queued
-again.
+installed against the pool as it is then: a transaction is parked only if the
+very transaction classified is still pooled (a readmitted envelope with other
+predicates has the same hash but is a new transaction), it is still a ready root
+or nonce-free transaction, and no builder report has fenced its blocker. A
+fenced transaction stays ready and is queued again.
 
 **Wakes.** A wake makes a dormant transaction ready and queues it for
 re-evaluation, which parks it again under whichever predicate still fails.
@@ -219,13 +221,19 @@ re-evaluation, which parks it again under whichever predicate still fails.
   next block reaches. Empty blocks still advance the head.
 - A reorg or a gap in the canonical-state feed wakes every dormant transaction.
 - The native builder reports the writes it makes before selection (deposits and
-  system calls), applied at once, and the state of each sealed block, applied
-  on a background thread so the build never waits on the validity pool. Queued
-  reports are applied before any canonical block is processed or any result is
-  installed. Reports only wake. Until the canonical block with that number is
-  applied, a transaction whose blocking location a report touched is not
-  parked; past 65,536 remembered locations, or after a report that destroyed an
-  account, nothing is parked until then.
+  system calls), applied at once, and the state of each sealed block, handed
+  over as a shared handle and converted and applied on a background thread so
+  the build neither walks it nor waits on the validity pool. Queued reports are
+  applied, or awaited if a background thread is converting them, before any
+  snapshot, canonical block or installed result, so block N's report always
+  reaches the pool before block N+1's snapshot. Reports only wake. Until the
+  canonical block with that number is applied, a transaction whose blocking
+  location a report touched is not parked; past 65,536 remembered locations, or
+  after a report that destroyed an account, nothing is parked until then.
+- A report for block B also wakes the transactions whose block-number bound B
+  satisfies, and no block-number blocker that the highest reported block
+  satisfies is parked, even while canonical maintenance lags behind the
+  builder.
 - A canary re-evaluates up to 64 dormant transactions per canonical block. One
   that matches is woken and counted as a false dormancy.
 
