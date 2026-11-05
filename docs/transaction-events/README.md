@@ -290,7 +290,8 @@ standard transactions and `tx_gas_limit + payer_auth_gas` for EIP-8130, where
 gas reserved on top of the sender's limit. The column is continuous across the
 activation, so `tx_gas_limit / metered_gas_used` measures how limits relate to
 consumption on both sides of it. The builder reads the metered value from the
-EVM right after execution; no receipt, header, state root, or RPC response
+EVM right after execution; if the EVM published none, both metered fields are
+omitted rather than guessed. No receipt, header, state root, or RPC response
 changes.
 `BUILDER_INCLUDED` is emitted when the builder finalizes the payload it can
 serve via `engine_getPayload` and includes

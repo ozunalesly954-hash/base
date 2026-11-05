@@ -1294,8 +1294,12 @@ impl BasePayloadBuilderCtx {
             let eip8130_committed_phases = Eip8130CommittedPhases::take();
             // Taken alongside: the gas this transaction metered, for the accepted event. `None`
             // only if the transaction never reached settlement, which an included user
-            // transaction always does; the billed gas is then the best available figure.
+            // transaction always does; the event then omits the metered fields rather than
+            // report a figure that would pass for a transaction using its whole limit.
             let metered_gas = MeteredGas::take();
+            if metered_gas.is_none() {
+                warn!(tx_hash = %tx_hash, "executed transaction published no metered gas");
+            }
 
             let execution_time = execution_start_time.elapsed();
 
@@ -1382,7 +1386,7 @@ impl BasePayloadBuilderCtx {
                     BuilderAcceptedEventData::new(
                         if is_success { "success" } else { "reverted" },
                         gas_used,
-                        metered_gas.unwrap_or_else(|| MeteredGas::new(gas_used)),
+                        metered_gas,
                         info,
                         limits,
                         Some(&tx_resources),

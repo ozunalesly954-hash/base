@@ -263,14 +263,16 @@ impl BuilderExpiredEventData {
 /// `gas_used` is the gas the transaction was billed and its receipt reports: under gas-limit
 /// billing its declared limit (plus `payer_auth_gas` for EIP-8130), before activation the gas it
 /// metered. `metered_gas_used` is the gas it metered either way (see [`MeteredGas`]), so one row
-/// holds `tx_gas_limit`, billed and metered gas across the activation boundary.
+/// holds `tx_gas_limit`, billed and metered gas across the activation boundary. Both metered
+/// fields are left out, rather than guessed, if the EVM did not publish them.
 #[derive(Debug, Serialize)]
 pub(crate) struct BuilderAcceptedEventData {
     #[serde(flatten)]
     budget: BuilderBudgetFields,
     execution_outcome: &'static str,
     gas_used: u64,
-    metered_gas_used: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metered_gas_used: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     payer_auth_gas: Option<u64>,
 }
@@ -280,7 +282,7 @@ impl BuilderAcceptedEventData {
     pub(crate) fn new(
         execution_outcome: &'static str,
         gas_used: u64,
-        metered_gas: MeteredGas,
+        metered_gas: Option<MeteredGas>,
         info: &ExecutionInfo,
         limits: &ResourceLimits,
         resources: Option<&TxResources>,
@@ -289,8 +291,8 @@ impl BuilderAcceptedEventData {
             budget: BuilderBudgetFields::new(info, limits, resources),
             execution_outcome,
             gas_used,
-            metered_gas_used: metered_gas.gas_used,
-            payer_auth_gas: metered_gas.payer_auth_gas,
+            metered_gas_used: metered_gas.map(|metered| metered.gas_used),
+            payer_auth_gas: metered_gas.and_then(|metered| metered.payer_auth_gas),
         }
     }
 }
