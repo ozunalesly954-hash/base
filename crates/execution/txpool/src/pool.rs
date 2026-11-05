@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     sync::Arc,
+    time::Instant,
 };
 
 use alloy_eips::{
@@ -531,6 +532,14 @@ where
             validity.wake_for_builder(*block, accounts);
         }
         ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
+    }
+
+    /// [`Self::apply_pending_dormancy_reports`] for a build about to select,
+    /// recording how long the build waited.
+    fn apply_pending_dormancy_reports_timed(&self) {
+        let started = Instant::now();
+        self.apply_pending_dormancy_reports();
+        ValidityPoolMetrics::dormancy_report_wait().record(started.elapsed().as_secs_f64());
     }
 
     /// Wakes the dormant validity transactions that canonical block `head`,
@@ -1702,7 +1711,7 @@ where
             ),
             transaction,
             propagate,
-            timestamp: std::time::Instant::now(),
+            timestamp: Instant::now(),
             origin,
             authority_ids: None,
         }
@@ -1750,7 +1759,7 @@ where
         // block's snapshot, whether it is still queued or a background apply
         // is converting it.
         if self.dormancy_enforced() {
-            self.apply_pending_dormancy_reports();
+            self.apply_pending_dormancy_reports_timed();
         }
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
         // the lane stores' iterators are snapshotted under one pair of read
@@ -2648,10 +2657,10 @@ where
         match report {
             BuilderReport::PreSelection(transitions) => {
                 let accounts = BuiltState::Transitions(transitions).accounts();
-                self.with_reports_applied(|validity| {
-                    validity.wake_for_builder(block_number, &accounts);
-                    ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
-                });
+                self.apply_pending_dormancy_reports_timed();
+                let mut validity = self.validity.pool.write();
+                validity.wake_for_builder(block_number, &accounts);
+                ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
             }
             BuilderReport::Sealed(state) => {
                 self.dormancy_reports.lock().push_built(block_number, state);
@@ -7800,6 +7809,43 @@ mod tests {
             let (early, snapshots) = early.recv().unwrap();
             assert_eq!(early, None, "the snapshot waited for the conversion");
             assert!(snapshots.recv().unwrap(), "and then saw block 2's report");
+        }
+
+        fn report_waits(recorder: &DebuggingRecorder) -> usize {
+            recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| match value {
+                    DebugValue::Histogram(samples)
+                        if key.key().name() == "txpool.validity.dormancy_report_wait" =>
+                    {
+                        Some(samples.len())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        }
+
+        #[rstest]
+        #[case::off(ValidityDormancyMode::Off, 0)]
+        #[case::enforce(ValidityDormancyMode::Enforce, 2)]
+        #[tokio::test]
+        async fn selection_records_its_wait_for_sealed_block_reports(
+            #[case] mode: ValidityDormancyMode,
+            #[case] waits: usize,
+        ) {
+            let (pool, _client) = dormancy_pool(mode);
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || {
+                pool.report_built_state(
+                    2,
+                    BuilderReport::PreSelection(&TransitionState::default()),
+                );
+                pool.best_transactions();
+            });
+            assert_eq!(report_waits(&recorder), waits);
         }
 
         #[tokio::test]

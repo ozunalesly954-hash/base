@@ -245,8 +245,11 @@ feed position leaves transactions ready.
 classifies nothing and builds the same snapshot as before. `enforce` keeps
 dormant transactions out of the snapshot. Metrics:
 `txpool.validity.dormant_transactions` (gauge),
-`txpool.validity.dormant_wakes` (histogram, per canonical block), and
-`txpool.validity.false_dormancy` (counter).
+`txpool.validity.dormant_wakes` (histogram, per canonical block),
+`txpool.validity.false_dormancy` (counter), and
+`txpool.validity.dormancy_report_wait` (histogram, seconds a build's snapshot or
+pre-selection report spent waiting for or applying queued sealed-block reports).
+In `off` the pool keeps no readiness indexes and builders send it no reports.
 
 ## Usage
 

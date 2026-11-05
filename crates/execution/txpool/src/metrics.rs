@@ -117,6 +117,8 @@ base_metrics::define_metrics! {
     dormant_wakes: histogram,
     #[describe("Dormant validity transactions the canary found runnable and woke")]
     false_dormancy: counter,
+    #[describe("Time a build's snapshot or pre-selection report spends waiting for or applying queued sealed-block reports, in seconds")]
+    dormancy_report_wait: histogram,
 }
 
 impl ValidityPoolMetrics {
