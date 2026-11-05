@@ -140,6 +140,10 @@ impl PendingDormancyReports {
         self.unsatisfied.extend(hashes.into_iter().take(room));
     }
 
+    pub(crate) const fn has_built(&self) -> bool {
+        !self.built.is_empty()
+    }
+
     pub(crate) fn take_built(&mut self) -> Vec<(u64, Vec<AccountTransition>)> {
         std::mem::take(&mut self.built)
     }

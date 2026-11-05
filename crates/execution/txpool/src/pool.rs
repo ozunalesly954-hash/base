@@ -1720,6 +1720,12 @@ where
         attributes: BestTransactionsAttributes,
     ) -> MergeBestTransactions<T, O> {
         let base_fee = attributes.basefee;
+        // A sealed block's report must reach the validity pool before the next
+        // block's snapshot. One still queued is applied here; one a background
+        // apply has taken holds the validity write lock until it is applied.
+        if self.dormancy_enforced() && self.dormancy_reports.lock().has_built() {
+            self.apply_pending_dormancy_reports();
+        }
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
         // the lane stores' iterators are snapshotted under one pair of read
         // guards, taken in lock order (sidecar before validity), so an admission
@@ -2614,6 +2620,7 @@ where
         let accounts = state.accounts();
         if let BuiltState::Transitions(_) = state {
             let mut validity = self.validity.pool.write();
+            self.apply_pending_built_state(&mut validity);
             validity.wake_for_builder(block_number, &accounts);
             ValidityPoolMetrics::record_dormancy(validity.dormant_len(), 0);
             return;
@@ -7686,6 +7693,23 @@ mod tests {
             pool.advance_dormancy(1, &empty_block());
 
             assert!(in_best(&pool, root), "the queued report woke it and fences its blocker");
+        }
+
+        #[tokio::test]
+        async fn the_next_snapshot_applies_a_sealed_block_report_still_queued() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let root = add(&pool, with_predicates(signed_1559(&signer, 0), [slot_is_one()])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            // Outside a runtime no background apply runs for the report.
+            let built = slot_change(0, 1);
+            std::thread::scope(|scope| {
+                scope.spawn(|| pool.report_built_state(2, BuiltState::Bundle(&built)));
+            });
+
+            assert!(in_best(&pool, root), "block 3's snapshot sees block 2's report");
         }
 
         #[tokio::test]
