@@ -7286,7 +7286,7 @@ mod tests {
             debugging::{DebugValue, DebuggingRecorder},
         };
         use revm::{
-            database::{AccountStatus, BundleAccount, states::StorageSlot},
+            database::{AccountStatus, BundleAccount, TransitionState, states::StorageSlot},
             primitives::HashMap as RevmHashMap,
             state::{AccountInfo, Bytecode},
         };
@@ -7444,6 +7444,27 @@ mod tests {
             let false_dormant = advance_counting_false_dormancy(&pool, 4, &empty_block());
             assert!(in_best(&pool, root), "block 5 satisfies the bound");
             assert_eq!(false_dormant, 0, "the release woke it, not the canary");
+        }
+
+        #[tokio::test]
+        async fn block_number_blocker_follows_the_build_height_when_canonical_lags() {
+            let (pool, client) = dormancy_pool(ValidityDormancyMode::Enforce);
+            let signer = funded_signer(&client);
+            let only_block_three = ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::from(3),
+            };
+            let root =
+                add(&pool, with_predicates(signed_1559(&signer, 0), [only_block_three])).await;
+            pool.advance_dormancy(1, &empty_block());
+            assert!(!in_best(&pool, root));
+
+            // Block 2 is built and sealed, but canonical maintenance still sits at block 1.
+            pool.report_built_state(3, BuiltState::Transitions(&TransitionState::default()));
+            assert!(in_best(&pool, root), "block 3 is being built");
+
+            pool.advance_dormancy(1, &empty_block());
+            assert!(in_best(&pool, root), "lagging classification must not park it again");
         }
 
         /// Only an anchored lane root can be dormant: a member behind a ready

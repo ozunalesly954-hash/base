@@ -180,6 +180,8 @@ pub(crate) struct Dormancy {
     /// Parking is suspended until the canonical head reaches this block.
     fence_all_until: Option<u64>,
     head: Option<u64>,
+    /// Highest block a builder reported building, which can run ahead of the canonical head.
+    build_height: Option<u64>,
 }
 
 impl Dormancy {
@@ -194,6 +196,7 @@ impl Dormancy {
             fence: HashMap::default(),
             fence_all_until: None,
             head: None,
+            build_height: None,
         }
     }
 
@@ -228,10 +231,22 @@ impl Dormancy {
         self.lanes.get(lane_id).copied()
     }
 
-    /// Whether builder reports since the canonical head wrote the location `predicate` reads.
-    pub(crate) fn is_fenced(&self, predicate: &ValidityPredicate) -> bool {
+    /// Whether builder reports since the canonical head wrote the location `predicate` reads, or
+    /// a builder already builds a block that satisfies its `release_block`.
+    pub(crate) fn is_fenced(
+        &self,
+        predicate: &ValidityPredicate,
+        release_block: Option<u64>,
+    ) -> bool {
         self.fence_all_until.is_some()
+            || release_block.is_some_and(|release| self.build_height >= Some(release))
             || self.fence.contains_key(&ValidityPredicateKey::for_predicate(predicate))
+    }
+
+    /// Returns the block-number blockers that block `block` satisfies.
+    fn release_through(&mut self, block: u64) -> impl Iterator<Item = TxHash> {
+        let pending = self.block_releases.split_off(&block.saturating_add(1));
+        std::mem::replace(&mut self.block_releases, pending).into_values().flatten()
     }
 
     pub(crate) fn park(
@@ -287,16 +302,14 @@ impl Dormancy {
             self.fence_all_until = None;
         }
         let mut woken = self.index.affected_by_accounts(accounts).affected_transactions;
-        let next_block = head.saturating_add(1);
-        let pending = self.block_releases.split_off(&next_block.saturating_add(1));
-        let released = std::mem::replace(&mut self.block_releases, pending);
-        woken.extend(released.into_values().flatten());
+        woken.extend(self.release_through(head.saturating_add(1)));
         woken
     }
 
     /// Records the state a builder wrote for `block` and returns the dormant transactions it
-    /// wakes. Until canonical block `block` is applied, transactions blocked on a written location
-    /// are not parked.
+    /// wakes, including those whose block-number bound `block` satisfies. Until canonical block
+    /// `block` is applied, transactions blocked on a written location are not parked, and a
+    /// block-number blocker `block` satisfies is never parked.
     pub(crate) fn wakes_for_builder(
         &mut self,
         block: u64,
@@ -316,7 +329,10 @@ impl Dormancy {
                 *fenced = (*fenced).max(block);
             }
         }
-        self.index.affected_by_accounts(accounts).affected_transactions
+        self.build_height = self.build_height.max(Some(block));
+        let mut woken = self.index.affected_by_accounts(accounts).affected_transactions;
+        woken.extend(self.release_through(block));
+        woken
     }
 
     /// Returns every dormant transaction, for a wake that cannot be targeted.

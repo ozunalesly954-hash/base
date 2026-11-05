@@ -1529,7 +1529,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     fn park(&mut self, hash: TxHash, predicate: ValidityPredicate, release_block: Option<u64>) {
         let Some(slot) = self.dormancy_slot(&hash) else { return };
-        if self.dormancy.is_fenced(&predicate) {
+        if self.dormancy.is_fenced(&predicate, release_block) {
             self.dormancy.enqueue(hash);
             return;
         }
