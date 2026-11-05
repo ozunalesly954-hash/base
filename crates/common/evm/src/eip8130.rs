@@ -516,6 +516,11 @@ impl Eip8130Executor {
                 Journal: core::fmt::Debug + JournalExt,
             >,
     {
+        // Simulation settles nothing and publishes no metered gas, but it still runs on
+        // a thread that may later `take()`: clear the slot so an unread value from an
+        // earlier transaction cannot be attributed to a later one.
+        MeteredGas::clear();
+
         // Clone the envelope + optional acting-actor hint before taking a mutable
         // borrow of `ctx` (same pattern as `execute`).
         let (signed, acting_actor_hint, mode) = evm
