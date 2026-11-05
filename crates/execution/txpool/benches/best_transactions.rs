@@ -13,6 +13,8 @@
 //!
 //! `dormant` is the `isolated` pool with dormancy enforced and every validity transaction
 //! blocked on an unset storage slot, so the snapshot walks only the standard transactions.
+//! `dormant_shared` makes 20 000 of those dormant validity transactions shared lanes with a
+//! standard successor queued behind each, so bridging must skip them without visiting them.
 //!
 //! The `isolated` pool has no sender with transactions in two stores. `shared` adds 1 000
 //! senders whose standard transaction is queued right behind their validity transaction, which
@@ -48,6 +50,8 @@ const QUEUED_STANDARD: usize = 20_000;
 const VALIDITY: usize = 25_000;
 /// Senders holding a validity transaction with a standard one queued behind it.
 const SHARED_LANES: usize = 1_000;
+/// Shared lanes in `dormant_shared`: every queued standard transaction rides a dormant root.
+const DORMANT_SHARED_LANES: usize = QUEUED_STANDARD;
 /// Candidates a block's worth of selection pulls from the iterator.
 const BLOCK_CANDIDATES: usize = 300;
 /// Tip of the standard successor in `shared`: above every other transaction in the pool.
@@ -109,7 +113,7 @@ fn large_pool(
         let mut shared = Vec::with_capacity(shared_lanes * 2);
         for index in 0..shared_lanes {
             let signer = funded_signer(&client);
-            shared.push(validity(&signer, 0, 2 + index as u128 % 50));
+            shared.push(resting_validity(&signer, 2 + index as u128 % 50));
             shared.push(standard(&signer, 1, successor_tip));
         }
         add(&pool, shared).await;
@@ -128,6 +132,7 @@ fn best_transactions_benches(c: &mut Criterion) {
     for (name, shared_lanes, successor_tip, dormancy) in [
         ("isolated", 0, OUTBIDDING_TIP, ValidityDormancyMode::Off),
         ("dormant", 0, OUTBIDDING_TIP, ValidityDormancyMode::Enforce),
+        ("dormant_shared", DORMANT_SHARED_LANES, OUTBIDDING_TIP, ValidityDormancyMode::Enforce),
         ("shared", SHARED_LANES, OUTBIDDING_TIP, ValidityDormancyMode::Off),
         ("shared_waiting", SHARED_LANES, WAITING_TIP, ValidityDormancyMode::Off),
     ] {
@@ -141,7 +146,7 @@ fn best_transactions_benches(c: &mut Criterion) {
                 assert_eq!(best.take(BLOCK_CANDIDATES).map(black_box).count(), BLOCK_CANDIDATES);
             });
         });
-        if shared_lanes == 0 {
+        if shared_lanes == 0 || dormancy == ValidityDormancyMode::Enforce {
             continue;
         }
         // Every pending transaction plus the shared successors; the whole pool

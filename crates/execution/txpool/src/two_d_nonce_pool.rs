@@ -477,6 +477,9 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Lanes with a pending run whose root is not dormant: the lanes a
     /// best-transactions snapshot walks. Kept in step with `lanes`.
     ready_lanes: HashSet<LaneId>,
+    /// The shared lanes that are also ready, so bridging standard descendants
+    /// walks only lanes a snapshot offers.
+    ready_shared_lanes: HashSet<LaneId>,
     /// Replay ids of the nonce-free transactions that are not dormant.
     ready_nonce_free: HashSet<B256>,
     dormancy: Dormancy,
@@ -509,6 +512,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ahead_of_state: HashMap::default(),
             shared_lanes: HashSet::default(),
             ready_lanes: HashSet::default(),
+            ready_shared_lanes: HashSet::default(),
             ready_nonce_free: HashSet::default(),
             dormancy: Dormancy::new(ValidityDormancyMode::Off),
         }
@@ -643,7 +647,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let Some(lane) = self.lanes.get(&lane_id) else {
             self.ahead_of_state.remove(&lane_id);
             self.shared_lanes.remove(&lane_id);
-            self.ready_lanes.remove(&lane_id);
+            self.set_lane_ready(lane_id, false);
             if let Some(root) = self.dormancy.dormant_lane_root(&lane_id) {
                 self.dormancy.remove(root);
             }
@@ -655,17 +659,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         {
             self.dormancy.remove(dormant);
         }
-        if root.is_some_and(|root| self.dormancy.is_dormant(&root)) {
-            self.ready_lanes.remove(&lane_id);
-        } else {
-            if lane.pending_len > 0 {
-                self.ready_lanes.insert(lane_id);
-            } else {
-                self.ready_lanes.remove(&lane_id);
-            }
-            if let Some(root) = root {
-                self.dormancy.enqueue(root);
-            }
+        let dormant = root.is_some_and(|root| self.dormancy.is_dormant(&root));
+        let ready = lane.pending_len > 0 && !dormant;
+        if let Some(root) = root.filter(|_| !dormant) {
+            self.dormancy.enqueue(root);
         }
         if lane.next_nonce > lane.state_nonce {
             self.ahead_of_state.insert(lane_id, lane.state_nonce);
@@ -676,6 +673,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             let key = self.eviction_key(tail, lane.is_fully_pending());
             self.eviction_order.insert(key);
             self.lane_candidates.insert(lane_id, key);
+        }
+        self.set_lane_ready(lane_id, ready);
+    }
+
+    fn set_lane_ready(&mut self, lane_id: LaneId, ready: bool) {
+        if ready {
+            self.ready_lanes.insert(lane_id);
+            if self.shared_lanes.contains(&lane_id) {
+                self.ready_shared_lanes.insert(lane_id);
+            }
+        } else {
+            self.ready_lanes.remove(&lane_id);
+            self.ready_shared_lanes.remove(&lane_id);
         }
     }
 
@@ -1178,12 +1188,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     pub(crate) fn mark_shared_lane(&mut self, lane_id: LaneId) {
         if self.lanes.contains_key(&lane_id) {
             self.shared_lanes.insert(lane_id);
+            if self.ready_lanes.contains(&lane_id) {
+                self.ready_shared_lanes.insert(lane_id);
+            }
         }
     }
 
     /// Clears the shared flag once the other store holds nothing in `lane_id`.
     pub(crate) fn unmark_shared_lane(&mut self, lane_id: &LaneId) {
         self.shared_lanes.remove(lane_id);
+        self.ready_shared_lanes.remove(lane_id);
     }
 
     /// Whether `lane_id` is flagged as shared with another store.
@@ -1191,14 +1205,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.shared_lanes.contains(lane_id)
     }
 
-    /// The shared lanes that currently have a pending run, with the nonce
-    /// right after that run.
+    /// The ready shared lanes, with the nonce right after their pending run.
     pub(crate) fn shared_lanes_pending_end(&self) -> impl Iterator<Item = (LaneId, u64)> + '_ {
-        self.shared_lanes.iter().filter(|lane_id| self.ready_lanes.contains(*lane_id)).filter_map(
-            |lane_id| {
-                self.lanes.get(lane_id).and_then(NonceLane::pending_end).map(|end| (*lane_id, end))
-            },
-        )
+        self.ready_shared_lanes.iter().filter_map(|lane_id| {
+            self.lanes.get(lane_id).and_then(NonceLane::pending_end).map(|end| (*lane_id, end))
+        })
     }
 
     /// Removes the exact transactions by hash without advancing lane state.
@@ -1524,9 +1535,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         self.dormancy.park(hash, slot, predicate, release_block);
         match slot {
-            DormantSlot::Lane(lane_id) => self.ready_lanes.remove(&lane_id),
-            DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.remove(&replay_id),
-        };
+            DormantSlot::Lane(lane_id) => self.set_lane_ready(lane_id, false),
+            DormantSlot::NonceFree(replay_id) => {
+                self.ready_nonce_free.remove(&replay_id);
+            }
+        }
     }
 
     /// Makes a dormant transaction ready and queues it for classification.
@@ -3022,6 +3035,35 @@ mod tests {
 
     fn protocol_lane_pool() -> TwoDNoncePool<BasePooledTransaction> {
         TwoDNoncePool::new(PriceBumpConfig::default()).with_protocol_nonce_lanes()
+    }
+
+    #[test]
+    fn bridging_walks_only_shared_lanes_whose_root_is_ready() {
+        let signer = signer();
+        let lane = (signer.address(), U256::ZERO);
+        let mut pool = protocol_lane_pool();
+        pool.set_dormancy_mode(ValidityDormancyMode::Enforce);
+        let root = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
+        let root_hash = *root.hash();
+        pool.insert_validated(root, 0).unwrap();
+        let root = pool.get(&root_hash).unwrap();
+        pool.mark_shared_lane(lane);
+        assert_eq!(pool.ready_shared_lanes, HashSet::from_iter([lane]));
+
+        let blocker = ValidityPredicate::BlockNumber {
+            op: ValidityOperator::GreaterThanOrEqual,
+            value: U256::from(10),
+        };
+        let dormant =
+            DormancyClassification::Dormant { predicate: blocker, release_block: Some(10) };
+        pool.install_dormancy(vec![(Arc::clone(&root), dormant)], Vec::new());
+        assert!(pool.ready_shared_lanes.is_empty(), "a dormant root takes its lane out");
+        assert_eq!(pool.shared_lanes_pending_end().count(), 0);
+
+        pool.wake_all_dormant();
+        assert_eq!(pool.ready_shared_lanes, HashSet::from_iter([lane]));
+        pool.unmark_shared_lane(&lane);
+        assert!(pool.ready_shared_lanes.is_empty());
     }
 
     #[test]
